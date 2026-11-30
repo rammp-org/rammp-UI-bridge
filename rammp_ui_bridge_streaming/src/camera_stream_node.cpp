@@ -166,7 +166,7 @@ StreamMeta::Extrinsics fake_extrinsics()
   StreamMeta::Extrinsics extrinsics;
   extrinsics.x = 0.0;
   extrinsics.y = 0.0;
-  extrinsics.z = 0.0;
+  extrinsics.z = 100.0;
   extrinsics.roll = 0.0;
   extrinsics.pitch = 0.0;
   extrinsics.yaw = 0.0;
@@ -220,20 +220,23 @@ public:
     this->declare_parameter<std::string>(
       "scene_camera_color_topic", "/scene_camera/color/image_raw");
     this->declare_parameter<std::string>(
+      "scene_camera_color_camera_info_topic", "/scene_camera/color/camera_info");
+    this->declare_parameter<std::string>(
       "scene_camera_depth_topic", "/scene_camera/depth/image_rect_raw");
     this->declare_parameter<std::string>(
       "scene_camera_depth_camera_info_topic", "/scene_camera/depth/camera_info");
     this->declare_parameter<std::string>("tf_base_frame", "base_link");
     this->declare_parameter<std::string>("scene_camera_tf_frame", "scene_camera");
-    // Fallback depth intrinsics/extrinsics (§7) -- when no real
-    // CameraInfo/TF has resolved yet (e.g. a mock/test publisher with no
-    // calibration or TF tree), send clearly-synthetic placeholder values
-    // instead of omitting the fields entirely, so UE always has *some*
-    // 3D-placement metadata to test its reprojection path against. Off by
-    // default is not an option here -- this is purely a test/dev
-    // convenience; disable via use_fake_depth_metadata_fallback:=false once
-    // real calibration/TF is wired up, so stale fake data is never
-    // mistaken for a real reading.
+    // Fallback intrinsics/extrinsics (§7) -- when no real CameraInfo/TF has
+    // resolved yet (e.g. a mock/test publisher with no calibration or TF
+    // tree), send clearly-synthetic placeholder values instead of omitting
+    // the fields entirely, so UE always has *some* 3D-placement metadata to
+    // test its reprojection path against. Shared by both the color and
+    // depth frames (not depth-only despite the name, kept for launch-file
+    // compatibility). Off by default is not an option here -- this is
+    // purely a test/dev convenience; disable via
+    // use_fake_depth_metadata_fallback:=false once real calibration/TF is
+    // wired up, so stale fake data is never mistaken for a real reading.
     this->declare_parameter<bool>("use_fake_depth_metadata_fallback", true);
     this->declare_parameter<double>("fake_intrinsics_hfov_deg", 60.0);
     // Raw, direct subscription -- same shared topic every engine with its
@@ -276,6 +279,12 @@ public:
       [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
         std::lock_guard<std::mutex> lock(camera_info_mutex_);
         latest_scene_depth_camera_info_ = msg;
+      });
+    scene_color_camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+      this->get_parameter("scene_camera_color_camera_info_topic").as_string(), qos,
+      [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(camera_info_mutex_);
+        latest_scene_color_camera_info_ = msg;
       });
     overlay_sub_ = this->create_subscription<rammp_ui_bridge_interfaces::msg::EngineOverlayImage>(
       this->get_parameter("engine_overlay_topic").as_string(), qos,
@@ -392,24 +401,67 @@ private:
 
   void on_scene_color(const sensor_msgs::msg::Image::ConstSharedPtr & msg)
   {
+    // Same best-effort intrinsics/extrinsics attachment as on_scene_depth
+    // (§7): the color frame's own CameraInfo (not the depth one) for
+    // intrinsics, and the shared scene-camera TF pose for extrinsics, so UE
+    // can reproject color pixels into world space too.
+    std::optional<StreamMeta::Intrinsics> intrinsics;
+    bool intrinsics_is_fake = false;
+    {
+      std::lock_guard<std::mutex> lock(camera_info_mutex_);
+      if (latest_scene_color_camera_info_) {
+        const auto & k = latest_scene_color_camera_info_->k;
+        intrinsics = StreamMeta::Intrinsics{k[0], k[4], k[2], k[5]};
+      }
+    }
+    std::optional<StreamMeta::Extrinsics> transform = lookup_scene_camera_extrinsics();
+    bool transform_is_fake = false;
+    if (use_fake_depth_metadata_fallback_) {
+      if (!intrinsics) {
+        intrinsics = fake_intrinsics(msg->width, msg->height, fake_intrinsics_hfov_deg_);
+        intrinsics_is_fake = true;
+      }
+      if (!transform) {
+        transform = fake_extrinsics();
+        transform_is_fake = true;
+      }
+    }
+
     const uint64_t frame_num = ++scene_color_frame_count_;
     if (frame_num == 1 || frame_num % 100 == 0) {
       RCLCPP_INFO(
         this->get_logger(),
         "scene color frame #%lu: channel=%u stream_id='%s' group='%s' %ux%u fmt='%s' "
-        "data_bytes=%zu connected=%s",
+        "data_bytes=%zu intrinsics=%s transform=%s connected=%s",
         static_cast<unsigned long>(frame_num), kSceneColorChannel, kSceneColorStreamId,
         kSceneGroup, msg->width, msg->height, msg->encoding.c_str(), msg->data.size(),
+        intrinsics ? (intrinsics_is_fake ? "FAKE" : "present") : "MISSING",
+        transform ? (transform_is_fake ? "FAKE" : "present") : "MISSING",
         sender_->is_connected() ? "true" : "false");
+      if (intrinsics) {
+        RCLCPP_INFO(
+          this->get_logger(), "  intrinsics: fx=%.3f fy=%.3f cx=%.3f cy=%.3f",
+          intrinsics->fx, intrinsics->fy, intrinsics->cx, intrinsics->cy);
+      }
+      if (transform) {
+        RCLCPP_INFO(
+          this->get_logger(),
+          "  transform (%s): x=%.3f y=%.3f z=%.3f roll=%.3f pitch=%.3f yaw=%.3f",
+          transform->space.c_str(), transform->x, transform->y, transform->z,
+          transform->roll, transform->pitch, transform->yaw);
+      }
     }
     if (!sender_->is_connected()) {
       return;
     }
+
     StreamMeta meta;
     meta.group = kSceneGroup;
     meta.role = "color";
     meta.stream_id = kSceneColorStreamId;
     meta.name = "Scene camera";
+    meta.intrinsics = intrinsics;
+    meta.transform = transform;
     try {
       sender_->send_image(
         kSceneColorChannel, msg->data.data(), msg->data.size(), msg->width, msg->height,
@@ -614,6 +666,7 @@ private:
   std::thread reconnect_thread_;
 
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr scene_color_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr scene_color_camera_info_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr scene_depth_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr scene_depth_camera_info_sub_;
   rclcpp::Subscription<rammp_ui_bridge_interfaces::msg::EngineOverlayImage>::SharedPtr
@@ -628,6 +681,7 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   std::mutex camera_info_mutex_;
   sensor_msgs::msg::CameraInfo::ConstSharedPtr latest_scene_depth_camera_info_;
+  sensor_msgs::msg::CameraInfo::ConstSharedPtr latest_scene_color_camera_info_;
   std::mutex extrinsics_mutex_;
   std::optional<StreamMeta::Extrinsics> last_scene_extrinsics_;
 

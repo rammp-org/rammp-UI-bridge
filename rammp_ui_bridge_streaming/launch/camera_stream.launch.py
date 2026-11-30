@@ -28,6 +28,14 @@ def generate_launch_description():
                 description="Scene camera's raw color image topic (§3.2)",
             ),
             DeclareLaunchArgument(
+                "scene_camera_color_camera_info_topic",
+                default_value="/scene_camera/color/camera_info",
+                description=(
+                    "Scene camera color's CameraInfo topic -- intrinsics "
+                    "(fx/fy/cx/cy) attached to every color frame sent to UE (§7)"
+                ),
+            ),
+            DeclareLaunchArgument(
                 "scene_camera_depth_topic",
                 default_value="/scene_camera/depth/image_rect_raw",
                 description="Scene camera's raw depth image topic (§3.2)",
@@ -75,6 +83,9 @@ def generate_launch_description():
                         ),
                         "scene_camera_color_topic": LaunchConfiguration(
                             "scene_camera_color_topic"
+                        ),
+                        "scene_camera_color_camera_info_topic": LaunchConfiguration(
+                            "scene_camera_color_camera_info_topic"
                         ),
                         "scene_camera_depth_topic": LaunchConfiguration(
                             "scene_camera_depth_topic"
