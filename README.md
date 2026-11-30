@@ -183,9 +183,10 @@ section for what's blocked on that.
 ## Deployment: this image as sheppy alternatives
 
 `Dockerfile` builds both `rammp_ui_bridge` and `rammp_ui_bridge_streaming`
-into one image, `FROM ghcr.io/rammp-org/rammp-base:2.2.0-jp6` (the first
-`rammp-base` release compiled against `rammp-interfaces-ros2` v2.1.0+,
-which is when `SetEngineOverlayVisible`/`UpdateUserInputPanel` were added to
+into one image, `FROM ghcr.io/rammp-org/rammp-base:2.3.0-jp6` (interfaces
+v2.2.0; any `rammp-base` from 2.2.0-jp6 on is compiled against
+`rammp-interfaces-ros2` v2.1.0+, which is when
+`SetEngineOverlayVisible`/`UpdateUserInputPanel` were added to
 `rammp_ui_bridge_interfaces` -- earlier base tags carry an older, incompatible
 copy of that package). CI (`.github/workflows/ci.yml`) validates,
 builds, tests, smoke-tests, and publishes it to
