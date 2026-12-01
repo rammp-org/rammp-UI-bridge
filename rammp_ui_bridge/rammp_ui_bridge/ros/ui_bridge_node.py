@@ -1410,7 +1410,7 @@ class UiBridgeNode(Node):
         def _to_ue_object(o: dict[str, Any]) -> dict[str, Any]:
             box = list(o.get("box", (0.0, 0.0, 0.0, 0.0)))
             centroid = self._object_centroid(o, box)
-            return {
+            ue_object: dict[str, Any] = {
                 "instance_id": o.get("instance_id", ""),
                 "perception_class": o.get("perception_class", ""),
                 # UE's FDetectedObject.box is a built-in FVector4 property.
@@ -1432,7 +1432,44 @@ class UiBridgeNode(Node):
                 "centroid": dict(zip("XY", centroid)),
                 "source": o.get("source", ""),
             }
-
+            # issue #7: optional 3D info -- "pose"/"size"/"pose_frame_id"
+            # keys, caller-supplied (e.g. _browse_objects_list), camera-
+            # relative (pose_frame_id is typically a scene-camera optical
+            # frame, i.e. ObjectDetections.header.frame_id). Sent straight
+            # through to UE as position_m/orientation, with
+            # frame="camera" -- UE itself applies the camera->world
+            # transform on its side (it already knows the scene camera's
+            # own extrinsics, pushed separately -- see §7/issue #8), so
+            # this bridge does not look anything up via TF for this.
+            # Omitted entirely -- not sent as zeros -- when there's no
+            # pose, per USER_INPUT_JSON_SCHEMA.md §3's "absent = unknown"
+            # convention.
+            pose = o.get("pose")
+            if pose:
+                ue_object["position_m"] = {
+                    "X": pose.get("x", 0.0),
+                    "Y": pose.get("y", 0.0),
+                    "Z": pose.get("z", 0.0),
+                }
+                ue_object["orientation"] = {
+                    "X": pose.get("qx", 0.0),
+                    "Y": pose.get("qy", 0.0),
+                    "Z": pose.get("qz", 0.0),
+                    "W": pose.get("qw", 1.0),
+                }
+                ue_object["frame"] = "camera"
+                size = o.get("size")
+                if size:
+                    ue_object["size_m"] = {
+                        "X": size.get("x", 0.0),
+                        "Y": size.get("y", 0.0),
+                        "Z": size.get("z", 0.0),
+                    }
+                last_seen = o.get("last_seen")
+                if last_seen is not None:
+                    elapsed = self.get_clock().now().nanoseconds * 1e-9 - last_seen
+                    ue_object["time_since_detection_s"] = max(0.0, elapsed)
+            return ue_object
         ue_objects = [_to_ue_object(o) for o in objects]
         # If every object shares one source, surface it as the top-level
         # stream_id too (UE's RammsBridgeSubsystem::OnDetectedObjectsJson
@@ -1474,16 +1511,17 @@ class UiBridgeNode(Node):
         # that hasn't resolved yet. The argument name is still matched
         # against the UFUNCTION's own parameter name ("DetectedObjectsJSON"),
         # not its DisplayName, either way.
+        detected_objects_json = json.dumps(
+            {
+                "stream_id": stream_id,
+                "selected_instance_id": selected_instance_id,
+                "objects": ue_objects,
+            }
+        )
         self.ue.call_resolved_function(
             "UpdateDetectedObjects",
             {
-                "DetectedObjectsJSON": json.dumps(
-                    {
-                        "stream_id": stream_id,
-                        "selected_instance_id": selected_instance_id,
-                        "objects": ue_objects,
-                    }
-                ),
+                "DetectedObjectsJSON": detected_objects_json,
             },
             fallback_display_name="Update Detected Objects",
         )

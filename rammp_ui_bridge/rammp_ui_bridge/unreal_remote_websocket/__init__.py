@@ -442,6 +442,16 @@ class UnrealRemoteWebsocket:
         except Exception as e:
             logger.warning(f"resolve_functions: failed to list presets: {e!r}")
             return self._function_resolution
+        if not presets:
+            # UE can legitimately report zero registered presets for a
+            # moment (e.g. mid hot-reload/BeginPlay, observed live
+            # 2026-12-01 right after a previously-successful resolution),
+            # with no exception raised along the way. Treat this exactly
+            # like the "failed to list presets" case above -- keep the
+            # last-known-good resolution instead of wiping it out, per
+            # this method's own documented resilience policy.
+            logger.warning("resolve_functions: UE reported zero registered presets -- keeping last resolution")
+            return self._function_resolution
 
         resolution: dict[str, dict[str, str]] = {}
         for preset_summary in presets:
