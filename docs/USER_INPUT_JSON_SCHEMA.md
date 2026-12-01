@@ -130,9 +130,24 @@ Bridge behavior while a `RequestUserInput` goal is active:
   "centroid": [0.0, 0.0],           // optional -- [x, y] tap-marker point in the same pixel
                                    // space as `box`; omit to let the bridge derive it as
                                    // [(x_min+x_max)/2, (y_min+y_max)/2] (see below)
-  "source": "scene" | "overlay"    // which video channel `box` is relative to --
+  "source": "scene" | "overlay",   // which video channel `box` is relative to --
                                    // "scene" (the shared scene/RGBD camera, §3.2) or
                                    // "overlay" (the calling engine's own camera stream, §3.3.1)
+  "pose": {"x":0.0,"y":0.0,"z":0.0,"qx":0.0,"qy":0.0,"qz":0.0,"qw":1.0},
+                                   // optional (issue #7) -- the object's 3D pose, in
+                                   // `pose_frame_id` below (typically a camera optical frame,
+                                   // e.g. `ObjectDetections.header.frame_id`); omit entirely
+                                   // for a 2D-only candidate. Matches
+                                   // `core.interfaces.ObjectRecord.last_pose`'s shape 1:1 so
+                                   // callers like the Orchestrator's own browse session
+                                   // (`_browse_objects_list`) can forward it unchanged.
+  "size": {"x":0.0,"y":0.0,"z":0.0}, // optional -- full box extent (metres) along `pose`'s own
+                                   // axes; ignored if `pose`/`pose_frame_id` is absent
+  "pose_frame_id": "string"        // required if `pose` is present -- the TF frame `pose` is
+                                   // expressed in; the bridge looks up this frame's transform
+                                   // to `tf_base_frame` (chair/base_link) itself (§7) before
+                                   // forwarding to UE -- `pose`/`size` are never sent to UE
+                                   // as-is
 }
 ```
 
@@ -158,6 +173,7 @@ in `ui_bridge_node.py`):**
 | `box` | no | `[0.0, 0.0, 0.0, 0.0]` |
 | `centroid` | no | derived from `box` as `[(x_min+x_max)/2, (y_min+y_max)/2]` |
 | `source` | no | `""` (UE treats this as "unknown, don't render") |
+| `pose` / `size` / `pose_frame_id` | no | omitted -- object has no 3D info (issue #7) |
 
 Every key is parsed leniently (missing keys fall back to the defaults
 above rather than rejecting the whole object/goal) -- the bridge only
@@ -177,6 +193,21 @@ JSON string or object (never a bare array) into its built-in
 `FVector4`/`FVector2D` struct properties. That re-encoding is purely a
 UE-facing wire detail -- the engine-facing schema documented here (plain
 arrays) is unaffected.
+
+When `pose`/`pose_frame_id` are present and the bridge's TF lookup from
+`pose_frame_id` to `tf_base_frame` succeeds, UE additionally receives
+(per-object, issue #7): `position_m` (`{"X","Y","Z"}`, metres, the
+object's centre, converted to `tf_base_frame`), `size_m` (`{"X","Y","Z"}`,
+`size` passed straight through -- already frame-invariant full extent),
+`orientation` (`{"X","Y","Z","W"}`, the pose's quaternion rotated into
+`tf_base_frame`), `frame` (always `"world"` once converted -- UE's static
+scene is built around the stationary chair/base_link, so that's the
+`"camera"`/`"world"` enum's `"world"` value, not a separate `"chair"`
+value UE doesn't define), and `time_since_detection_s` (`now - last_seen`,
+clamped to `>= 0`; only present if the caller supplied a `last_seen` epoch
+timestamp). All five keys are omitted together -- never sent as zeros --
+if there's no `pose`, no `pose_frame_id`, or the TF lookup fails that
+tick (`_transform_pose_to_base` in `ui_bridge_node.py`).
 
 ---
 

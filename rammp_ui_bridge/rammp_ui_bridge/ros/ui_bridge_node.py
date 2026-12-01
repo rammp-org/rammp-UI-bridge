@@ -262,6 +262,20 @@ def _quat_multiply(
     )
 
 
+def _quat_rotate_vector(
+    q: tuple[float, float, float, float], v: tuple[float, float, float]
+) -> tuple[float, float, float]:
+    """Rotates a 3D vector ``v`` by quaternion ``q`` (ROS order ``(x, y, z,
+    w)``) via ``q ⊗ (v, 0) ⊗ q⁻¹`` -- used by ``_transform_pose_to_base``
+    to carry an object's position into a new frame alongside its
+    orientation (``_quat_multiply`` above)."""
+    x, y, z, w = q
+    qv = (v[0], v[1], v[2], 0.0)
+    q_conj = (-x, -y, -z, w)
+    rx, ry, rz, _ = _quat_multiply(_quat_multiply(q, qv), q_conj)
+    return rx, ry, rz
+
+
 def _tf_to_ue_extrinsics(transform_stamped, *, optical: bool = False) -> dict[str, float]:
     """Converts a ``geometry_msgs/TransformStamped`` (e.g. from a
     ``tf2_ros.Buffer.lookup_transform`` call) into the
@@ -790,6 +804,60 @@ class UiBridgeNode(Node):
                 throttle_duration_sec=5.0,
             )
             return self._last_scene_camera_extrinsics
+
+    def _transform_pose_to_base(
+        self, pose: dict[str, float], frame_id: str
+    ) -> tuple[dict[str, float], dict[str, float]] | None:
+        """issue #7: converts a detected object's pose -- ``pose`` is
+        ``{"x","y","z","qx","qy","qz","qw"}`` (``core.interfaces.
+        ObjectRecord.last_pose``'s shape, forwarded as-is through
+        ``RequestUserInput``'s ``objects[]`` by whichever caller built it,
+        e.g. the Orchestrator's own browse session -- see
+        ``_browse_objects_list``) -- from ``frame_id`` (typically a scene
+        camera's optical frame, i.e. ``ObjectDetections.header.frame_id``)
+        into ``tf_base_frame`` (chair/base_link), so UE always receives
+        object positions relative to the stationary chair rather than the
+        (potentially moving) camera.
+
+        Returns ``(position, orientation)`` as UE-struct-shaped
+        ``{"X","Y","Z"[,"W"]}`` dicts, or ``None`` if the TF lookup fails
+        -- unlike ``_lookup_scene_camera_extrinsics``'s "keep stale"
+        convention, there's no single last-good value to fall back to per
+        *object*, so a lookup failure here just means this one push omits
+        the 3D fields for that object this tick."""
+        base_frame = self.get_parameter("tf_base_frame").value
+        if not frame_id:
+            return None
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                base_frame, frame_id, rclpy.time.Time(), timeout=Duration(seconds=1.0)
+            )
+        except Exception as exc:  # tf2's own exception hierarchy, kept broad on purpose
+            self.get_logger().warning(
+                f"TF2 lookup failed for object pose '{base_frame}' -> '{frame_id}': {exc}",
+                throttle_duration_sec=5.0,
+            )
+            return None
+        t = transform.transform.translation
+        q_t = (
+            transform.transform.rotation.x,
+            transform.transform.rotation.y,
+            transform.transform.rotation.z,
+            transform.transform.rotation.w,
+        )
+        position = (pose.get("x", 0.0), pose.get("y", 0.0), pose.get("z", 0.0))
+        orientation = (
+            pose.get("qx", 0.0),
+            pose.get("qy", 0.0),
+            pose.get("qz", 0.0),
+            pose.get("qw", 1.0),
+        )
+        px, py, pz = _quat_rotate_vector(q_t, position)
+        qx, qy, qz, qw = _quat_multiply(q_t, orientation)
+        return (
+            {"X": px + t.x, "Y": py + t.y, "Z": pz + t.z},
+            {"X": qx, "Y": qy, "Z": qz, "W": qw},
+        )
 
     def _stream_ready(self, frame_kind: str) -> bool:
         """True if python-side camera streaming is enabled and the TCP
@@ -1410,7 +1478,7 @@ class UiBridgeNode(Node):
         def _to_ue_object(o: dict[str, Any]) -> dict[str, Any]:
             box = list(o.get("box", (0.0, 0.0, 0.0, 0.0)))
             centroid = self._object_centroid(o, box)
-            return {
+            ue_object: dict[str, Any] = {
                 "instance_id": o.get("instance_id", ""),
                 "perception_class": o.get("perception_class", ""),
                 # UE's FDetectedObject.box is a built-in FVector4 property.
@@ -1432,6 +1500,40 @@ class UiBridgeNode(Node):
                 "centroid": dict(zip("XY", centroid)),
                 "source": o.get("source", ""),
             }
+            # issue #7: optional 3D info -- "pose"/"size"/"pose_frame_id"
+            # keys, caller-supplied (e.g. _browse_objects_list), camera-
+            # relative. Converted here (the TF buffer/UE connection both
+            # live on this bridge, not the caller) into tf_base_frame and
+            # sent as UE's documented position_m/size_m/orientation/frame/
+            # time_since_detection_s keys. Omitted entirely -- not sent as
+            # zeros -- when there's no pose (2D-only candidate) or the TF
+            # lookup fails this tick, per USER_INPUT_JSON_SCHEMA.md §3's
+            # "absent = unknown" convention.
+            pose = o.get("pose")
+            frame_id = o.get("pose_frame_id", "")
+            if pose and frame_id:
+                transformed = self._transform_pose_to_base(pose, frame_id)
+                if transformed is not None:
+                    position_m, orientation = transformed
+                    ue_object["position_m"] = position_m
+                    ue_object["orientation"] = orientation
+                    # tf_base_frame (chair/base_link) is this bridge's
+                    # stationary reference -- the only one UE's static
+                    # scene is built around -- hence "world", not "chair"
+                    # (not one of the two values UE's frame enum defines).
+                    ue_object["frame"] = "world"
+                    size = o.get("size")
+                    if size:
+                        ue_object["size_m"] = {
+                            "X": size.get("x", 0.0),
+                            "Y": size.get("y", 0.0),
+                            "Z": size.get("z", 0.0),
+                        }
+                    last_seen = o.get("last_seen")
+                    if last_seen is not None:
+                        elapsed = self.get_clock().now().nanoseconds * 1e-9 - last_seen
+                        ue_object["time_since_detection_s"] = max(0.0, elapsed)
+            return ue_object
 
         ue_objects = [_to_ue_object(o) for o in objects]
         # If every object shares one source, surface it as the top-level
