@@ -225,11 +225,11 @@ string request_json
 #        "source": str,         # "scene" or "overlay" -- which video channel `box` is
 #                                # relative to, see §5.2.D
 #        "pose": {"x":f,"y":f,"z":f,"qx":f,"qy":f,"qz":f,"qw":f},   # optional (issue #7) --
-#                                # 3D pose in "pose_frame_id" below; bridge TF-converts to
-#                                # tf_base_frame before forwarding, see §5.2.D and
+#                                # 3D pose in the scene camera's own frame; forwarded to UE
+#                                # as-is (frame="camera"), see §5.2.D and
 #                                # docs/USER_INPUT_JSON_SCHEMA.md §3
 #        "size": {"x":f,"y":f,"z":f},    # optional -- full box extent, metres
-#        "pose_frame_id": str}  # required if "pose" present -- TF frame "pose" is in
+#        "pose_frame_id": str}  # optional, currently unused by this bridge
 #     ],
 #     "stream_id": str,          # optional -- overrides the top-level stream_id the bridge
 #                                # would otherwise infer from objects' own "source" fields
@@ -1109,13 +1109,14 @@ Mechanics (`_push_engine_objects` in the reference implementation):
    `box`/`centroid` unchanged for objects that don't carry a
    `box_norm` (e.g. an engine's own overlay-camera objects, which have
    no associated image size to normalize against).
-3a. `pose`/`size`/`pose_frame_id` (issue #7), if present and the frame
-   resolves, additionally produce `position_m`/`size_m`/`orientation`/
-   `frame`/`time_since_detection_s` on the pushed object -- see
-   `docs/USER_INPUT_JSON_SCHEMA.md` §3 for the exact shape/semantics and
-   `_transform_pose_to_base` in `ui_bridge_node.py` for the TF conversion.
-   All five keys are omitted together (not sent as zeros) when there's no
-   `pose` or the lookup fails that tick.
+3a. `pose`/`size` (issue #7), if present, are forwarded as-is (no TF
+   conversion) as `position_m`/`size_m`/`orientation`/`frame`/
+   `time_since_detection_s` on the pushed object -- `frame` is always
+   `"camera"`, so UE applies its own camera->world transform using the
+   scene camera extrinsics it already receives separately (see
+   `docs/USER_INPUT_JSON_SCHEMA.md` §3 for the exact shape/semantics).
+   All four keys are omitted together (not sent as zeros) when there's no
+   `pose`.
 4. `selected_instance_id` is sent inside the same JSON payload as
    `objects` on every push, reflecting the goal's current
    `selected_instance_id` (§3.1.1).
