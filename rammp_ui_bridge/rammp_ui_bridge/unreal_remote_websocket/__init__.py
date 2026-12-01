@@ -217,6 +217,11 @@ class UnrealRemoteWebsocket:
         # closes the original just-reconnected race this was built for.
         self._ensure_resolved_attempted_generation = -1
         self._ui_event_since_sequence = 0
+        # Which _connection_generation poll_ui_events_loop has already
+        # resynced its baseline against (see that method's docstring) --
+        # -1 so the very first connection (process start, generation 1)
+        # also gets treated as "new", not just reconnects.
+        self._poll_baseline_generation = -1
         # Populated by resolve_functions() (scheduled on every WS (re)connect,
         # alongside list_presets()): cpp_name -> {"preset": ..., "display_name": ...}
         # for each of RESOLVED_FUNCTION_CPP_NAMES actually found exposed (with
@@ -742,17 +747,34 @@ class UnrealRemoteWebsocket:
         does -- so downstream dispatch code needs no changes to consume
         events from either transport.
 
-        Starts at ``SinceSequence=0`` and always passes the last
-        ``LatestSequence`` it received. If UE ever reports a
-        ``LatestSequence`` lower than our own last-seen value, UE has
-        restarted -- reset to 0 (the caller is responsible for re-pushing
-        current panel/object state after a restart, same as any other
-        reconnect)."""
+        Starts at ``SinceSequence=0``, but the very first poll of each new
+        connection (a fresh process start, or any WS reconnect -- i.e.
+        whenever ``self._connection_generation`` has advanced past the
+        generation this loop last resynced against) is treated as a
+        baseline-only resync: UE's own last-~16-event ring buffer isn't
+        cleared across a reconnect/our own restart, so naively asking
+        ``SinceSequence=0`` there would hand back whatever stale taps/
+        button-presses UE still has buffered from *before* this connection
+        even existed, and nothing downstream (``_try_resolve_active_input_
+        goal``) checks event age/``seq`` -- it would just get matched
+        against whatever ``RequestUserInput`` goal happens to be active
+        right now, a silent stale-input replay bug. Instead, that first
+        poll only adopts UE's current ``LatestSequence`` as our own cursor
+        and discards whatever ``Events`` came with it, exactly like any
+        other reconnect: the caller is responsible for re-pushing current
+        panel/object state, not the backlog of old input.
+
+        On every later poll within the same connection generation,
+        ``SinceSequence`` always carries the last ``LatestSequence``
+        received, and a ``LatestSequence`` lower than that (UE itself
+        restarted mid-connection, e.g. a hot-reload) resets the cursor to 0
+        the same way."""
         period = 1.0 / self.ui_event_poll_rate_hz
         while not self.ws_shutdown:
             if self.ws_client is None or self.preset is None:
                 await asyncio.sleep(period)
                 continue
+            is_first_poll_of_generation = self._poll_baseline_generation != self._connection_generation
             try:
                 resp = await self.call_resolved_function_and_wait(
                     "PollUIEvents",
@@ -777,6 +799,18 @@ class UnrealRemoteWebsocket:
             result = returned_values[0] if returned_values else {}
             latest_sequence = result.get("LatestSequence", self._ui_event_since_sequence)
             events = result.get("Events", [])
+
+            if is_first_poll_of_generation:
+                if events:
+                    logger.info(
+                        f"PollUIEvents: new connection (generation {self._connection_generation}) -- "
+                        f"discarding {len(events)} buffered event(s) from before this connection and "
+                        f"resyncing SinceSequence to UE's current LatestSequence ({latest_sequence})"
+                    )
+                self._ui_event_since_sequence = latest_sequence
+                self._poll_baseline_generation = self._connection_generation
+                await asyncio.sleep(period)
+                continue
 
             if latest_sequence < self._ui_event_since_sequence:
                 logger.info(
