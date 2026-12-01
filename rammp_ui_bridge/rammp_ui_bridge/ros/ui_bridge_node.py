@@ -1518,13 +1518,6 @@ class UiBridgeNode(Node):
                 "objects": ue_objects,
             }
         )
-        # Debug aid: log the exact JSON about to be sent to UE so pose/size
-        # presence (or its absence) for a given instance_id can be checked
-        # directly against this bridge's own log, without needing to
-        # inspect UE's side or re-derive the payload from request_json.
-        self.get_logger().info(
-            f"_push_engine_objects: sending DetectedObjectsJSON={detected_objects_json}"
-        )
         self.ue.call_resolved_function(
             "UpdateDetectedObjects",
             {
