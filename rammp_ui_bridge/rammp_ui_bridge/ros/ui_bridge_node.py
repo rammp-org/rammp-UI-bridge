@@ -1470,7 +1470,6 @@ class UiBridgeNode(Node):
                     elapsed = self.get_clock().now().nanoseconds * 1e-9 - last_seen
                     ue_object["time_since_detection_s"] = max(0.0, elapsed)
             return ue_object
-        self.get_logger().debug(f"_push_engine_objects: received objects={json.dumps(objects)}")
         ue_objects = [_to_ue_object(o) for o in objects]
         # If every object shares one source, surface it as the top-level
         # stream_id too (UE's RammsBridgeSubsystem::OnDetectedObjectsJson
