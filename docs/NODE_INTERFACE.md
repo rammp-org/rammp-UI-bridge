@@ -27,8 +27,9 @@ implementation-language question itself.
 | `ue_host` | string | `127.0.0.1` | IP/hostname of the UE instance |
 | `ue_ws_port` | int | `30020` | UE Remote Control WebSocket API port |
 | `ue_preset` | string | `RCPS` | UE Remote Control preset name to register against (issue #13: the Jetson/robot-deployed UE build exposes `RCPS`, not the older `RCP_RammsBridge`; a name mismatch here doesn't fail loudly -- functions just never resolve, see `resolve_functions()`) |
-| `ue_user_input_property_label` | string | `LastUIEventJSON` | Preset property watched by the legacy property-push path (§5.1). The shipped receiver's own property is `UIEventsJson`; this one is kept for older UI builds and runs alongside the poll below |
-| `ue_ui_event_poll_rate_hz` | double (Hz) | `15.0` | How often the bridge calls `PollUIEvents` for buffered taps (§5.1) |
+| `ue_user_input_property_label` | string | `LastUIEventJSON` | Preset property watched by the legacy property-push path (§5.1), kept for older UI builds |
+| `ue_ui_events_mode` | string | `notify` | How UI events reach the bridge (§5.1): `notify` -- UE pushes changes of the receiver's `UIEventsJson` property, nothing is polled; `poll` -- the `PollUIEvents` loop below. A launch argument and a key in both sheppy fragments. Use `poll` against the editor's PIE: there the preset watches the editor world's receiver, whose `UIEventsJson` never changes |
+| `ue_ui_event_poll_rate_hz` | double (Hz) | `15.0` | How often the bridge calls `PollUIEvents` for buffered taps, in `ue_ui_events_mode:=poll` only (§5.1) |
 | `connection_publish_period` | double (seconds) | `1.0` | Interval between connection-status publishes |
 
 ## 3. ROS2-facing interfaces
@@ -730,9 +731,48 @@ Transport: UE's Remote Control WebSocket API
 (`ws://<ue_host>:<ue_ws_port>`), with the bridge registering `ue_preset` on
 every connect (including reconnects after a dropped connection).
 
-**Preset functions are addressed by their exposed label, not their C++ name.**
-The receiver's `PollUIEvents` is exposed as `Poll UIEvents`, `UpdatePanel` as
-`Update Panel`, and so on, so the call is
+**Calls into UE are WS `object.call` messages, which UE doesn't reply to.**
+UE writes at most one queued WebSocket message per client per frame (24/s on
+the Jetson) and its queue has no limit, so every reply competes for that budget
+and anything beyond it waits, delaying every later reply and event. The bridge
+therefore sends its inputs (`UpdateDetectedObjects`, `SetAllJointTargets`,
+`UpdatePanel`, `Open`/`CloseCameraFeed`) as
+
+```json
+{"MessageName": "object.call", "Parameters": {"ObjectPath": "/Game/Maps/Map_UI.Map_UI:PersistentLevel.RammsBridgeReceiver_1", "FunctionName": "UpdatePanel", "Parameters": {"PanelJSON": "..."}, "GenerateTransaction": false}}
+```
+
+addressed by the `UFUNCTION`'s own name on the object(s) the preset exposes it
+on (`OwnerObjects`), both found by `resolve_functions()` on every connect --
+and forgotten on every new connection, since a restarted UE can have recreated
+its objects at other paths and a call to a stale one fails silently. UE
+sends nothing back, success or failure; a failed call is only logged on UE's
+side as `WebSocket Function call failed`. Until resolution has found a
+function, a call falls back to the tunnelled preset call below, which UE does
+reply to. So that those replies can't crowd out the discovery replies that would
+end the fallback, **only one fallback call per function is unanswered at a
+time, and only the newest call waits behind it** (each input carries the whole
+current state, so an intermediate one is not worth sending). Unpaced, the
+inputs' 40/s plus the joints' 10/s outran UE's 24 replies/s: after a few seconds
+unresolved, every discovery reply arrived later than its timeout, nothing
+resolved again on that connection, and no UI event arrived (measured against
+RammpUI). Once a function resolves, its newest call goes out as `object.call`
+and any older fallback still waiting is dropped. A call never lands after a
+newer one for the same function: the first call on a connection can wait for
+discovery while later ones go out as fallbacks, and it is dropped when it
+resumes if a newer one came meanwhile (sent then, it would have left UE on the
+older panel or camera-feed state).
+
+**Requests that need an answer** (preset discovery, the UI-event baseline) go
+through the WS `"http"` tunnel with a `RequestId`, which UE echoes at the top
+level of its reply, so each reply is matched to its request. Discovery
+describes every preset in one `PUT /remote/batch` request, so it costs two
+replies per connection whatever the number of presets. (UE's WS `"batch"`
+message doesn't help: it replies to each request in it separately.)
+
+**Through the tunnel, preset functions are addressed by their exposed label,
+not their C++ name.** The receiver's `PollUIEvents` is exposed as
+`Poll UIEvents`, `UpdatePanel` as `Update Panel`, and so on, so the call is
 `PUT /remote/preset/RCPS/function/Poll%20UIEvents`;
 `.../function/PollUIEvents` fails with
 `"Unable to resolve the preset field."`
@@ -752,20 +792,43 @@ what the receiver logged.)
 
 ### 5.1 UE → bridge: UI event schema
 
-**Two paths deliver the same events, and the bridge runs both.**
+**UE buffers every tap behind a monotonic sequence counter, and the bridge
+takes the events from it in one of two ways** (`ue_ui_events_mode`), plus a
+legacy one. All funnel into the same handler (`_on_ue_user_input`), one
+event's JSON at a time.
 
-1. **`PollUIEvents` (current).** UE buffers every tap behind a monotonic
-   sequence counter, and the bridge calls the preset function
+1. **Notifications of `UIEventsJson` (`notify`, the default).** The bridge is
+   registered for the preset's notifications, and UE sends a
+   `PresetFieldsChanged` message whenever the receiver's `UIEventsJson`
+   (below) changes, carrying its new value: UE's last 16 events. Several
+   changes within one notification interval arrive as one message, but its
+   value still holds every event, so the bridge dispatches each event whose
+   `seq` is above the last one it handled, in `seq` order, exactly once.
+   Nothing polls. On each connection the bridge first reads the property's
+   current `latest_seq` and starts there, so the events UE still holds from
+   before the connection (a previous bridge run's taps) aren't replayed.
+   Notifications that arrive before that read's reply are held, then looked
+   at again: UE sends them in order with its replies, so none holds anything
+   newer than the starting point, and one with a lower `latest_seq` is just
+   older -- not UE's sequence restarting, which would replay every event it
+   holds. Discovery (and with it this read) runs once per connection even
+   when several callers ask for it at once.
+   UE detects the change in packaged builds by watching the property every
+   `RemoteControl.FramesBetweenPropertyWatch` frames, and in the editor and
+   `-game` from `RammsBridgeReceiver`'s own change notification; it sends
+   notifications every `WebControl.FramesBetweenPropertyNotifications`
+   frames (RammpUI's `DefaultEngine.ini`: 2 and 1). Measured against RammpUI
+   at 24 FPS with 40 inputs/s going the other way: about 75 ms from UE
+   posting an event to the bridge's handler.
+2. **`PollUIEvents` (`poll`).** The bridge calls the preset function
    `PollUIEvents(SinceSequence) -> (LatestSequence, Events)` at
    `ue_ui_event_poll_rate_hz` (default 15 Hz). `Events` is an array of JSON
-   **strings**, one per event, each with its own `seq`. Because the bridge
-   asks for everything after the last `seq` it saw, no event can be missed
-   between two polls -- unlike a property watch, where two taps between
-   deliveries collapse into one.
-2. **Property push (legacy).** The bridge also watches the preset property
+   **strings**, one per event, each with its own `seq`. Each poll is a
+   request and a reply, so it uses UE's per-frame message budget even when
+   nothing happened.
+3. **Property push (legacy).** The bridge also watches the preset property
    named by `ue_user_input_property_label` for `ChangedFields` events, for
-   UI builds that predate `PollUIEvents`. Both paths funnel into the same
-   handler (`_on_ue_user_input`).
+   UI builds that predate the receiver.
 
 The shipped receiver's own outbound property is **`UIEventsJson`** (exposed
 on the preset with the label `UIEvents Json`), and it holds an *envelope*

@@ -34,6 +34,9 @@ params:
   ue_stream_port: 30030
   ue_preset: "RAMMP"
   ue_log_level: "INFO"
+  # "notify" (UE pushes UIEventsJson changes) or "poll" (the PollUIEvents
+  # loop at ue_ui_event_poll_rate_hz) -- see docs/NODE_INTERFACE.md §5.1.
+  ue_ui_events_mode: "notify"
   # Not launch-file overridden; these fall back to ui_bridge_node.py's own
   # declare_parameter() defaults even when run via the launch file too.
   ue_user_input_property_label: "LastUIEventJSON"

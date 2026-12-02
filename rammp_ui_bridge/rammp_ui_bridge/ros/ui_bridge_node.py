@@ -345,6 +345,13 @@ class UiBridgeNode(Node):
         # property-watch path above is left running unchanged alongside
         # this -- see UnrealRemoteWebsocket's docstring.
         self.declare_parameter("ue_ui_event_poll_rate_hz", 15.0)
+        # How UE's UI events (taps, button presses) reach the bridge:
+        # "notify" (default) -- UE pushes its UIEventsJson property's changes
+        # over the preset subscription, so nothing polls and no request/reply
+        # traffic competes with the inputs going the other way (UE writes one
+        # WS message per client per frame: 24/s on the Jetson); "poll" -- the
+        # PollUIEvents loop at ue_ui_event_poll_rate_hz, as before.
+        self.declare_parameter("ue_ui_events_mode", "notify")
         self.declare_parameter("connection_publish_period", 1.0)
         # §3.2 Bridge <-> Camera: the scene camera's raw color/depth topics.
         # Depth's topic name depends on which scene_camera alternative a
@@ -643,6 +650,7 @@ class UiBridgeNode(Node):
             user_input_callback=self._on_ue_user_input,
             user_input_property_label=self.get_parameter("ue_user_input_property_label").value,
             ui_event_poll_rate_hz=self.get_parameter("ue_ui_event_poll_rate_hz").value,
+            ui_events_mode=str(self.get_parameter("ue_ui_events_mode").value),
         )
 
         self._scene_color_sub = None
@@ -1272,10 +1280,11 @@ class UiBridgeNode(Node):
     # ------------------------------------------------------------------
     def _on_ue_user_input(self, raw: str) -> None:
         """Invoked (on the UE WebSocket's asyncio thread) whenever UE
-        reports a tap -- either via the legacy "LastUIEventJSON" property
-        push, or via the 2026-11-04 PollUIEvents polling design (see
-        UnrealRemoteWebsocket.poll_ui_events_loop) -- both funnel through
-        this same callback. Valid UE-originated commands are
+        reports a tap -- via UIEventsJson change notifications (the default,
+        see UnrealRemoteWebsocket._on_ui_events_value), the PollUIEvents
+        polling fallback (ue_ui_events_mode:=poll), or the legacy
+        "LastUIEventJSON" property push -- all funnel through this same
+        callback, one event's JSON at a time. Valid UE-originated commands are
         ``select_object`` (legacy property-push naming) / ``object_tapped``
         (PollUIEvents naming -- same meaning, same ``instance_id`` field)
         and ``button_press``. Every tap is resolved purely against
