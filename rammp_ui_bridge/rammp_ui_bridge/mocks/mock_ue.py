@@ -58,6 +58,7 @@ import argparse
 import asyncio
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 
@@ -121,8 +122,14 @@ def _owner(path: str) -> dict[str, str]:
     return {"Name": path.rsplit(".", 1)[-1], "Class": "", "Path": path}
 
 
-def _preset_description() -> dict[str, Any]:
-    """What UE's GET /remote/preset/RCPS says, cut down to what the bridge reads."""
+def _preset_description(bound: bool = True) -> dict[str, Any]:
+    """What UE's GET /remote/preset/RCPS says, cut down to what the bridge reads.
+
+    ``bound=False`` is UE before the receiver's BeginPlay: every entry is
+    there, but with no OwnerObjects."""
+    def owners(path: str) -> list[dict[str, str]]:
+        return [_owner(path)] if bound else []
+
     return {
         "Preset": {
             "Name": _PRESET,
@@ -133,7 +140,7 @@ def _preset_description() -> dict[str, Any]:
                         {
                             "DisplayName": display_name,
                             "UnderlyingFunction": {"Name": cpp_name},
-                            "OwnerObjects": [_owner(path)],
+                            "OwnerObjects": owners(path),
                         }
                         for cpp_name, (display_name, path) in _FUNCTIONS.items()
                     ],
@@ -141,7 +148,7 @@ def _preset_description() -> dict[str, Any]:
                         {
                             "DisplayName": _UI_EVENTS_LABEL,
                             "UnderlyingProperty": {"Name": "UIEventsJson", "Type": "FString"},
-                            "OwnerObjects": [_owner(_RECEIVER_PATH)],
+                            "OwnerObjects": owners(_RECEIVER_PATH),
                         }
                     ],
                 }
@@ -157,10 +164,22 @@ class MockUEServer:
     ``UnrealRemoteWebsocket`` (the real client side of this protocol) uses
     for the opposite direction."""
 
-    def __init__(self, state: _State) -> None:
+    def __init__(self, state: _State, frame_rate: Optional[float] = None, receiver_bound_after_s: float = 0.0) -> None:
+        """``frame_rate``: send at most one message per frame, as UE's
+        WebSocket server does (it writes one queued message per client per
+        tick; the queue has no limit) -- None sends at once. Lets a test see
+        replies queue up the way they do in UE. ``receiver_bound_after_s``:
+        for that long after starting, report the preset's entries with no
+        OwnerObjects and answer UIEventsJson reads with 404, as UE does
+        before the RammsBridgeReceiver's BeginPlay."""
         self.state = state
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws: Any = None
+        self.frame_rate = frame_rate
+        self.receiver_bound_after_s = receiver_bound_after_s
+        self._started = time.monotonic()
+        self._outbox: list[tuple[Any, str]] = []
+        self.max_outbox = 0  # the longest the paced queue got
         # RammsBridgeSubsystem's event buffer: the last 16 events, by seq.
         self._sequence = 0
         self._recent_events: list[dict[str, Any]] = []
@@ -203,7 +222,28 @@ class MockUEServer:
         code, body = self._http(params.get("Url", ""), params.get("Verb", "GET"), params.get("Body") or {})
         # UE echoes the request's RequestId (-1 without one) at the top level.
         reply = {"RequestId": params.get("RequestId", -1), "ResponseCode": code, "ResponseBody": body}
-        await ws.send(json.dumps(reply))
+        await self._send(ws, json.dumps(reply))
+
+    def receiver_bound(self) -> bool:
+        return time.monotonic() - self._started >= self.receiver_bound_after_s
+
+    async def _send(self, ws, text: str) -> None:
+        if not self.frame_rate:
+            await ws.send(text)
+            return
+        self._outbox.append((ws, text))
+        self.max_outbox = max(self.max_outbox, len(self._outbox))
+
+    async def _pace(self) -> None:
+        """One queued message per frame, like UE's WebSocket server."""
+        while True:
+            await asyncio.sleep(1.0 / self.frame_rate)
+            if self._outbox:
+                ws, text = self._outbox.pop(0)
+                try:
+                    await ws.send(text)
+                except Exception:
+                    pass  # that connection is gone
 
     def _http(self, url: str, verb: str, body: dict[str, Any]) -> tuple[int, Any]:
         """The few Remote Control HTTP routes the bridge uses."""
@@ -216,8 +256,10 @@ class MockUEServer:
                 responses.append({"RequestId": request.get("RequestId"), "ResponseCode": code, "ResponseBody": sub_body})
             return 200, {"Responses": responses}
         if url == f"/remote/preset/{_PRESET}":
-            return 200, _preset_description()
+            return 200, _preset_description(self.receiver_bound())
         if url == f"/remote/preset/{_PRESET}/property/{_UI_EVENTS_LABEL}":
+            if not self.receiver_bound():
+                return 404, {"errorMessage": "Unable to resolve the preset field."}
             return 200, {"PropertyValues": [{"ObjectPath": _RECEIVER_PATH, "PropertyValue": self._ui_events_json()}]}
         if "/function/" in url:
             display_name = url.rsplit("/function/", 1)[-1]
@@ -283,12 +325,15 @@ class MockUEServer:
                 {"PropertyLabel": _UI_EVENTS_LABEL, "ObjectPath": _RECEIVER_PATH, "PropertyValue": self._ui_events_json()}
             ],
         }
-        asyncio.run_coroutine_threadsafe(ws.send(json.dumps(payload)), self.loop)
+        asyncio.run_coroutine_threadsafe(self._send(ws, json.dumps(payload)), self.loop)
         self.state.note(f"sent user input: {event}")
         return True
 
     async def serve_forever(self, host: str, port: int) -> None:
         self.loop = asyncio.get_running_loop()
+        self._started = time.monotonic()
+        if self.frame_rate:
+            asyncio.ensure_future(self._pace())
         async with websockets.serve(self._handler, host, port, max_size=None):
             self.state.note(f"mock UE listening on ws://{host}:{port}")
             await asyncio.Future()  # run until cancelled

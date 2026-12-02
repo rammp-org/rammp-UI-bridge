@@ -746,7 +746,16 @@ addressed by the `UFUNCTION`'s own name on the object(s) the preset exposes it
 on (`OwnerObjects`), both found by `resolve_functions()` on every connect. UE
 sends nothing back, success or failure; a failed call is only logged on UE's
 side as `WebSocket Function call failed`. Until resolution has found a
-function, a call falls back to the tunnelled preset call below.
+function, a call falls back to the tunnelled preset call below, which UE does
+reply to. So that those replies can't crowd out the discovery replies that would
+end the fallback, **only one fallback call per function is unanswered at a
+time, and only the newest call waits behind it** (each input carries the whole
+current state, so an intermediate one is not worth sending). Unpaced, the
+inputs' 40/s plus the joints' 10/s outran UE's 24 replies/s: after a few seconds
+unresolved, every discovery reply arrived later than its timeout, nothing
+resolved again on that connection, and no UI event arrived (measured against
+RammpUI). Once a function resolves, its newest call goes out as `object.call`
+and any older fallback still waiting is dropped.
 
 **Requests that need an answer** (preset discovery, the UI-event baseline) go
 through the WS `"http"` tunnel with a `RequestId`, which UE echoes at the top

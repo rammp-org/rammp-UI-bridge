@@ -76,6 +76,13 @@ UI_EVENTS_PROPERTY_CPP_NAME = "UIEventsJson"
 # the default) or "poll" (the PollUIEvents loop, kept as a fallback).
 UI_EVENTS_MODES = ("notify", "poll")
 
+# How long a fallback call (a tunnelled preset call made while its function is
+# not resolved yet) waits for UE's reply before the next one for the same
+# function may go out. Long on purpose: the wait is what keeps the fallback
+# inside UE's one-message-per-frame budget, and a reply that does come late
+# still finds nothing waiting for it (it is dropped as unmatched).
+FALLBACK_REPLY_TIMEOUT_S = 5.0
+
 # UFUNCTION/C++ names of the RammsBridgeReceiver functions the bridge needs
 # to call, used to auto-resolve each one's *current* preset + DisplayName
 # (see UnrealRemoteWebsocket.resolve_functions) -- UE's Remote Control HTTP
@@ -267,6 +274,13 @@ class UnrealRemoteWebsocket:
         # for each of RESOLVED_FUNCTION_CPP_NAMES actually found exposed (with
         # a non-empty OwnerObjects) in some registered preset.
         self._function_resolution: dict[str, dict[str, Any]] = {}
+        # Fallback calls (tunnelled, so UE replies to each) for functions not
+        # resolved yet: per function, only the NEWEST call waits here while
+        # one is in flight -- see _send_fallback.
+        self._fallback_pending: dict[str, tuple[str, dict[str, Any], Optional[str]]] = {}
+        self._fallback_in_flight: set[str] = set()
+        # (cpp_name, connection generation) pairs already warned about.
+        self._fallback_warned: set[tuple[str, int]] = set()
 
         # -- UI events by notification (ui_events_mode="notify") ----------
         # Where UIEventsJson is exposed: {"preset", "label", "object_paths"},
@@ -754,27 +768,26 @@ class UnrealRemoteWebsocket:
         async def _do() -> None:
             resolution = await self._ensure_resolved(cpp_name)
             if resolution is not None and resolution.get("object_paths"):
-                for object_path in resolution["object_paths"]:
-                    if not await self.object_call(
-                        object_path, resolution.get("function", cpp_name), function_parameters
-                    ):
-                        logger.debug(f"call_resolved_function({cpp_name!r}): not connected, dropped")
-                        return
+                # Newer than any fallback still waiting for this function.
+                self._fallback_pending.pop(cpp_name, None)
+                await self._object_call_all(cpp_name, resolution, function_parameters)
                 return
             if resolution is not None:
-                self.call_function(
-                    resolution["display_name"], function_parameters, preset=resolution["preset"]
+                await self._send_fallback(
+                    cpp_name, resolution["display_name"], function_parameters, resolution["preset"]
                 )
                 return
             if fallback_display_name is not None:
-                logger.warning(
-                    f"call_resolved_function({cpp_name!r}): not resolved -- falling "
-                    f"back to hardcoded DisplayName {fallback_display_name!r} on "
-                    f"preset {(fallback_preset or self.preset)!r}"
-                )
-                self.call_function(
-                    fallback_display_name, function_parameters, preset=fallback_preset
-                )
+                warned = (cpp_name, self._connection_generation)
+                if warned not in self._fallback_warned:
+                    self._fallback_warned.add(warned)
+                    logger.warning(
+                        f"call_resolved_function({cpp_name!r}): not resolved -- falling "
+                        f"back to hardcoded DisplayName {fallback_display_name!r} on "
+                        f"preset {(fallback_preset or self.preset)!r}, newest call only "
+                        "while one is unanswered (logged once per connection)"
+                    )
+                await self._send_fallback(cpp_name, fallback_display_name, function_parameters, fallback_preset)
                 return
             logger.warning(
                 f"call_resolved_function({cpp_name!r}): not resolved and no fallback "
@@ -782,6 +795,63 @@ class UnrealRemoteWebsocket:
             )
 
         asyncio.run_coroutine_threadsafe(_do(), self.loop)
+
+    async def _object_call_all(
+        self, cpp_name: str, resolution: dict[str, Any], function_parameters: dict[str, Any]
+    ) -> None:
+        for object_path in resolution["object_paths"]:
+            if not await self.object_call(object_path, resolution.get("function", cpp_name), function_parameters):
+                logger.debug(f"call_resolved_function({cpp_name!r}): not connected, dropped")
+                return
+
+    async def _send_fallback(
+        self,
+        cpp_name: str,
+        display_name: str,
+        function_parameters: dict[str, Any],
+        preset: Optional[str],
+    ) -> None:
+        """A tunnelled preset call for a function that isn't resolved yet,
+        kept inside UE's reply budget.
+
+        UE replies to every tunnelled call and writes at most one message per
+        frame (24/s on the Jetson). Sent at the callers' rate (40/s detected
+        objects, 10/s joints), unresolved calls queued replies faster than UE
+        could send them, until the discovery replies that would resolve the
+        functions arrived later than their timeout -- after which nothing
+        ever resolved on that connection, and UI events never came (measured
+        against RammpUI). So per function only one fallback call is
+        unanswered at a time, and only the NEWEST call waits behind it: each
+        input is the whole current state (objects, joint targets, panel), so
+        an intermediate one is not worth UE's bandwidth. Once the function
+        resolves, the newest call goes out as ``object.call`` instead."""
+        self._fallback_pending[cpp_name] = (display_name, function_parameters, preset)
+        if cpp_name in self._fallback_in_flight:
+            return  # the sender below takes it when the reply comes
+        self._fallback_in_flight.add(cpp_name)
+        try:
+            while cpp_name in self._fallback_pending:
+                display_name, function_parameters, preset = self._fallback_pending.pop(cpp_name)
+                resolution = self._function_resolution.get(cpp_name)
+                if resolution is not None and resolution.get("object_paths"):
+                    await self._object_call_all(cpp_name, resolution, function_parameters)
+                    continue
+                if self.ws_client is None:
+                    logger.debug(f"call_resolved_function({cpp_name!r}): not connected, dropped")
+                    self._fallback_pending.pop(cpp_name, None)
+                    return
+                try:
+                    await self.call_function_and_wait(
+                        display_name,
+                        function_parameters,
+                        timeout=FALLBACK_REPLY_TIMEOUT_S,
+                        quiet=True,
+                        preset=preset,
+                    )
+                except Exception as e:  # timeout, or the connection went away mid-call
+                    logger.debug(f"call_resolved_function({cpp_name!r}): fallback call: {e!r}")
+        finally:
+            self._fallback_in_flight.discard(cpp_name)
 
     async def call_resolved_function_and_wait(
         self,

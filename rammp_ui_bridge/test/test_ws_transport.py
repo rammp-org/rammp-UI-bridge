@@ -41,6 +41,9 @@ def _make_client(received=None):
     client._next_request_id = 1
     client._function_resolution = {}
     client._last_logged_resolution = None
+    client._fallback_pending = {}
+    client._fallback_in_flight = set()
+    client._fallback_warned = set()
     client._ui_events_resolution = {"preset": "RCPS", "label": "UIEvents Json", "object_paths": [RECEIVER]}
     client._ui_events_cursor = None
     client._ui_events_baseline_generation = -1
@@ -258,4 +261,112 @@ def test_end_to_end_against_mock_ue():
             time.sleep(0.05)
         assert [e["button_id"] for e in received] == ["one", "two"]
     finally:
+        client.shutdown()
+
+
+def _wait(predicate, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_unresolved_fallback_sends_only_the_newest_call_while_one_is_unanswered():
+    client = _make_client()
+    client._ensure_resolved_attempted_generation = client._connection_generation  # no on-demand resolve
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    client.loop = loop
+    sent = client.ws_client.sent
+    try:
+        for i in range(5):
+            client.call_resolved_function(
+                "UpdateDetectedObjects", {"DetectedObjectsJSON": str(i)}, fallback_display_name="Update Detected Objects"
+            )
+        assert _wait(lambda: len(sent) == 1, 1.0)
+        time.sleep(0.1)
+        assert len(sent) == 1  # the others wait for its reply
+        first = sent[0]["Parameters"]
+        assert first["Url"] == "/remote/preset/RCPS/function/Update Detected Objects"
+        assert first["Body"]["Parameters"] == {"DetectedObjectsJSON": "0"}
+        loop.call_soon_threadsafe(client._on_ws_message, {"RequestId": first["RequestId"], "ResponseCode": 200}, "")
+        assert _wait(lambda: len(sent) == 2, 1.0)
+        second = sent[1]["Parameters"]
+        assert second["Body"]["Parameters"] == {"DetectedObjectsJSON": "4"}  # the newest, not 1..3
+
+        # Resolved meanwhile: the next call goes out as object.call, and nothing
+        # older follows it when the outstanding fallback is answered.
+        client._function_resolution = {
+            "UpdateDetectedObjects": {
+                "preset": "RCPS",
+                "display_name": "Update Detected Objects",
+                "function": "UpdateDetectedObjects",
+                "object_paths": [RECEIVER],
+            }
+        }
+        client.call_resolved_function("UpdateDetectedObjects", {"DetectedObjectsJSON": "5"})
+        assert _wait(lambda: len(sent) == 3, 1.0)
+        assert sent[2]["MessageName"] == "object.call"
+        assert sent[2]["Parameters"]["Parameters"] == {"DetectedObjectsJSON": "5"}
+        loop.call_soon_threadsafe(client._on_ws_message, {"RequestId": second["RequestId"], "ResponseCode": 200}, "")
+        time.sleep(0.2)
+        assert len(sent) == 3
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+
+
+def test_fallback_inputs_leave_room_for_discovery_against_paced_ue():
+    """UE writes one message per frame and replies to every tunnelled call.
+    With the receiver bound only after 1.5 s, the node's inputs (40/s objects,
+    10/s joints) go out as fallbacks first. Unpaced, their replies queued
+    faster than UE sent them, discovery timed out from then on, and no UI
+    event ever arrived (measured against RammpUI)."""
+    from rammp_ui_bridge.mocks.mock_ue import MockUEServer, _State
+
+    port = _free_port()
+    state = _State()
+    mock = MockUEServer(state, frame_rate=24.0, receiver_bound_after_s=1.5)
+    mock_loop = asyncio.new_event_loop()
+    threading.Thread(target=lambda: mock_loop.run_until_complete(mock.serve_forever("127.0.0.1", port)), daemon=True).start()
+    assert _wait(lambda: mock.loop is not None, 2.0)
+    received = []
+    client = UnrealRemoteWebsocket(
+        host="127.0.0.1",
+        ws_port=port,
+        preset="RCPS",
+        user_input_callback=lambda raw: received.append(json.loads(raw)),
+        function_resolve_period_s=1.0,
+    )
+    stop = threading.Event()
+
+    def inputs():
+        n = 0
+        while not stop.is_set():
+            n += 1
+            client.call_resolved_function(
+                "UpdateDetectedObjects",
+                {"DetectedObjectsJSON": json.dumps({"objects": [], "n": n})},
+                fallback_display_name="Update Detected Objects",
+            )
+            if n % 4 == 0:
+                client.call_resolved_function(
+                    "SetAllJointTargets", {"Values": [float(n)]}, fallback_display_name="Set All Joint Targets"
+                )
+            time.sleep(0.025)
+
+    sender = threading.Thread(target=inputs, daemon=True)
+    sender.start()
+    try:
+        assert _wait(
+            lambda: "UpdateDetectedObjects" in client._function_resolution and client._ui_events_cursor is not None, 6.0
+        ), f"never resolved; UE's outbound queue reached {mock.max_outbox}"
+        mock.send_user_input({"event_type": "button_press", "button_id": "after_bind"})
+        assert _wait(lambda: received, 2.0)
+        assert [e["button_id"] for e in received] == ["after_bind"]
+        assert mock.max_outbox < 24, f"UE's outbound queue reached {mock.max_outbox} (a second of frames)"
+    finally:
+        stop.set()
+        sender.join()
         client.shutdown()
