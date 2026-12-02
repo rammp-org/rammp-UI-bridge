@@ -743,7 +743,9 @@ therefore sends its inputs (`UpdateDetectedObjects`, `SetAllJointTargets`,
 ```
 
 addressed by the `UFUNCTION`'s own name on the object(s) the preset exposes it
-on (`OwnerObjects`), both found by `resolve_functions()` on every connect. UE
+on (`OwnerObjects`), both found by `resolve_functions()` on every connect --
+and forgotten on every new connection, since a restarted UE can have recreated
+its objects at other paths and a call to a stale one fails silently. UE
 sends nothing back, success or failure; a failed call is only logged on UE's
 side as `WebSocket Function call failed`. Until resolution has found a
 function, a call falls back to the tunnelled preset call below, which UE does
@@ -801,6 +803,12 @@ event's JSON at a time.
    Nothing polls. On each connection the bridge first reads the property's
    current `latest_seq` and starts there, so the events UE still holds from
    before the connection (a previous bridge run's taps) aren't replayed.
+   Notifications that arrive before that read's reply are held, then looked
+   at again: UE sends them in order with its replies, so none holds anything
+   newer than the starting point, and one with a lower `latest_seq` is just
+   older -- not UE's sequence restarting, which would replay every event it
+   holds. Discovery (and with it this read) runs once per connection even
+   when several callers ask for it at once.
    UE detects the change in packaged builds by watching the property every
    `RemoteControl.FramesBetweenPropertyWatch` frames, and in the editor and
    `-game` from `RammsBridgeReceiver`'s own change notification; it sends

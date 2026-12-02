@@ -310,7 +310,29 @@ class MockUEServer:
         sends the ``PresetFieldsChanged`` notification UE sends for
         ``UIEventsJson``. Returns False (and logs, instead of raising) if
         nothing is connected -- a browser button press with no bridge
-        attached should fail soft (the event stays buffered, as in UE)."""
+        attached should fail soft (the event stays buffered, as in UE).
+
+        Callable from any thread (the HTTP page's handler threads, tests):
+        the event is posted on the mock's own event loop, so the sequence
+        number, the buffer and the notification's place in the outbound
+        order all change in one step, as on UE's game thread. Concurrent
+        callers would otherwise share a seq or queue snapshots out of
+        order."""
+        loop = self.loop
+        if loop is None or not loop.is_running():
+            return self._post_event(command)  # nothing else touches the buffer yet
+        try:
+            on_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            return self._post_event(command)
+        return asyncio.run_coroutine_threadsafe(self._post_event_on_loop(command), loop).result(timeout=5.0)
+
+    async def _post_event_on_loop(self, command: dict[str, Any]) -> bool:
+        return self._post_event(command)
+
+    def _post_event(self, command: dict[str, Any]) -> bool:
         self._sequence += 1
         event = dict(command, seq=self._sequence)
         self._recent_events = (self._recent_events + [event])[-_MAX_RECENT_EVENTS:]
@@ -325,7 +347,8 @@ class MockUEServer:
                 {"PropertyLabel": _UI_EVENTS_LABEL, "ObjectPath": _RECEIVER_PATH, "PropertyValue": self._ui_events_json()}
             ],
         }
-        asyncio.run_coroutine_threadsafe(self._send(ws, json.dumps(payload)), self.loop)
+        # On the loop: queued now, so notifications keep the order of their seqs.
+        asyncio.ensure_future(self._send(ws, json.dumps(payload)))
         self.state.note(f"sent user input: {event}")
         return True
 

@@ -14,6 +14,7 @@ runs the real client against ``mocks/mock_ue.py`` over a loopback WebSocket.
 import asyncio
 import json
 import socket
+import sys
 import threading
 import time
 
@@ -370,3 +371,134 @@ def test_fallback_inputs_leave_room_for_discovery_against_paced_ue():
         stop.set()
         sender.join()
         client.shutdown()
+
+
+def test_held_snapshots_older_than_the_baseline_are_not_a_sequence_restart():
+    """Baseline 10, with snapshots 9, 10 and 11 held from before it: only
+    event 11 is new. Taking snapshot 9 for UE restarting its sequence would
+    replay the stale taps 9 and 10 into whatever goal is active now."""
+    received = []
+    client = _make_client(received)
+    for latest in (9, 10, 12, 11):  # 12 before 11: held snapshots compare to the cursor, not the baseline
+        events = [(s, _press(f"tap{s}")) for s in range(max(1, latest - 2), latest + 1)]
+        field = {"PropertyLabel": "UIEvents Json", "PropertyValue": _value(latest, *events)}
+        client._on_ws_message({"Type": "PresetFieldsChanged", "PresetName": "RCPS", "ChangedFields": [field]}, "")
+
+    async def _latest():
+        return 10
+
+    client._read_ui_events_latest_seq = _latest
+    asyncio.run(client._ensure_ui_events_baseline())
+    assert [e["button_id"] for e in received] == ["tap11", "tap12"]
+    assert client._ui_events_cursor == 12
+
+
+def test_a_second_baseline_read_does_not_rewind_the_cursor():
+    """Two baseline reads in flight at once: the later reply (an older
+    latest_seq) must not move the cursor back over an event already
+    dispatched, which would deliver it again."""
+    received = []
+    client = _make_client(received)
+    replies = [asyncio.Event(), asyncio.Event()]
+    values = [9, 9]
+    order = []
+
+    async def _latest():
+        index = len(order)
+        order.append(index)
+        await replies[index].wait()
+        return values[index]
+
+    client._read_ui_events_latest_seq = _latest
+
+    async def run():
+        a = asyncio.ensure_future(client._ensure_ui_events_baseline())
+        b = asyncio.ensure_future(client._ensure_ui_events_baseline())
+        await asyncio.sleep(0)
+        replies[0].set()
+        await a
+        client._on_ui_events_value(_value(10, (10, _press("ten"))))
+        replies[1].set()
+        await b
+        client._on_ui_events_value(_value(11, (10, _press("ten")), (11, _press("eleven"))))
+
+    asyncio.run(run())
+    assert [e["button_id"] for e in received] == ["ten", "eleven"]
+
+
+def test_concurrent_resolves_share_one_discovery_pass():
+    client = _make_client()
+    passes = []
+
+    async def _pass():
+        passes.append(1)
+        await asyncio.sleep(0.05)
+        return {"UpdatePanel": {"preset": "RCPS"}}
+
+    client._resolve_functions_pass = _pass
+
+    async def run():
+        return await asyncio.gather(client.resolve_functions(), client.resolve_functions())
+
+    results = asyncio.run(run())
+    assert len(passes) == 1
+    assert results[0] == results[1] == {"UpdatePanel": {"preset": "RCPS"}}
+
+
+def test_a_reconnect_forgets_owner_paths_until_rediscovery():
+    """A restarted UE can have recreated its objects at other paths, and an
+    object.call to a stale one fails with no reply: after a reconnect the
+    calls take the fallback until discovery has run again."""
+    client = _make_client()
+    client._function_resolution = {
+        "UpdatePanel": {"preset": "RCPS", "display_name": "Update Panel", "function": "UpdatePanel", "object_paths": [RECEIVER]}
+    }
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    client.loop = loop
+    try:
+        new_ws = _FakeWs()
+        client._on_connected(new_ws)
+        assert client._function_resolution == {}
+        client._ensure_resolved_attempted_generation = client._connection_generation  # no on-demand resolve
+        client.call_resolved_function("UpdatePanel", {"PanelJSON": "{}"}, fallback_display_name="Update Panel")
+        assert _wait(lambda: new_ws.sent, 1.0)
+        assert new_ws.sent[0]["MessageName"] == "http"
+        assert new_ws.sent[0]["Parameters"]["Url"] == "/remote/preset/RCPS/function/Update Panel"
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+
+
+def test_mock_posts_events_from_many_threads_in_one_order():
+    """mock_ue's HTTP page posts taps from handler threads: every event gets
+    its own seq, and the notifications go out in seq order."""
+    from rammp_ui_bridge.mocks.mock_ue import MockUEServer, _State
+
+    mock = MockUEServer(_State())
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    mock.loop = loop
+    sent = []
+
+    class _Recorder:
+        async def send(self, text):
+            sent.append(json.loads(text))
+
+    mock._ws = _Recorder()
+    switch = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads often, so an unserialized post interleaves
+    try:
+        threads = [
+            threading.Thread(target=lambda t=t: [mock.send_user_input(_press(f"t{t}_{i}")) for i in range(25)])
+            for t in range(8)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert _wait(lambda: len(sent) == 200, 2.0)
+        latest = [json.loads(m["ChangedFields"][0]["PropertyValue"])["latest_seq"] for m in sent]
+        assert latest == list(range(1, 201))
+    finally:
+        sys.setswitchinterval(switch)
+        loop.call_soon_threadsafe(loop.stop)

@@ -141,6 +141,11 @@ class UnrealRemoteWebsocket:
         ws_port: WebSocket API port (default: 30020)
     """
 
+    # The resolve_functions() pass in flight, with the connection generation
+    # it started on (see resolve_functions).
+    _resolve_pass: Optional[tuple[int, "asyncio.Future[dict[str, dict[str, str]]]"]] = None
+    _connection_generation = 0
+
     def __init__(
         self,
         host: str = "127.0.0.1",
@@ -312,12 +317,7 @@ class UnrealRemoteWebsocket:
                 # max_size=None: a preset description or batch reply can be
                 # larger than the websockets library's 1 MiB default.
                 async with websockets.connect(self.base_url, max_size=None) as ws:
-                    self.ws_client = ws
-                    self._connection_generation += 1
-                    # A new connection (or a restarted UE) needs its own
-                    # UI-event baseline: see _on_ui_events_value.
-                    self._ui_events_cursor = None
-                    self._early_changed_fields = []
+                    self._on_connected(ws)
                     print("GUI connected.")
                     self._disconnected_logged = False
                     await self.register_preset()  # Register preset on connect
@@ -343,6 +343,20 @@ class UnrealRemoteWebsocket:
                         print("GUI disconnected.")
                         self._disconnected_logged = True
                     await asyncio.sleep(3)  # Wait before trying to reconnect
+
+    def _on_connected(self, ws) -> None:
+        """What every new WebSocket connection starts from."""
+        self.ws_client = ws
+        self._connection_generation += 1
+        # A new connection (or a restarted UE) needs its own UI-event
+        # baseline: see _on_ui_events_value.
+        self._ui_events_cursor = None
+        self._early_changed_fields = []
+        # Where functions live is rediscovered on every connection: a
+        # restarted UE can have recreated them at other object paths, and an
+        # object.call to a stale path fails with no reply. Until
+        # rediscovery, calls take the paced fallback (see _send_fallback).
+        self._function_resolution = {}
 
     def _on_ws_message(self, command: dict, message: str) -> None:
         """Routes one message from UE (runs on the receive loop)."""
@@ -548,6 +562,20 @@ class UnrealRemoteWebsocket:
         return bodies
 
     async def resolve_functions(self) -> dict[str, dict[str, str]]:
+        """Runs one discovery pass (``_resolve_functions_pass``), or joins the
+        one already in flight on this connection: the background loop and a
+        caller's on-demand ``_ensure_resolved`` otherwise both ran a pass at
+        the first connect, doubling discovery's replies and reading the UI
+        event baseline twice."""
+        generation = self._connection_generation
+        running = self._resolve_pass
+        if running is not None and running[0] == generation and not running[1].done():
+            return await asyncio.shield(running[1])
+        task = asyncio.ensure_future(self._resolve_functions_pass())
+        self._resolve_pass = (generation, task)
+        return await asyncio.shield(task)
+
+    async def _resolve_functions_pass(self) -> dict[str, dict[str, str]]:
         """Auto-discovers, across *every* preset UE currently has
         registered (not just ``self.preset``), which preset+DisplayName
         currently exposes each UFUNCTION in ``RESOLVED_FUNCTION_CPP_NAMES``.
@@ -1111,6 +1139,8 @@ class UnrealRemoteWebsocket:
         latest = await self._read_ui_events_latest_seq()
         if generation != self._connection_generation:
             return  # reconnected meanwhile: the new connection does its own
+        if self._ui_events_baseline_generation == generation:
+            return  # set while this read was in flight; moving it now would replay or skip events
         if latest is None:
             logger.warning("UIEventsJson: couldn't read UE's current latest_seq -- will retry")
             return
@@ -1119,8 +1149,18 @@ class UnrealRemoteWebsocket:
         logger.info(f"UIEventsJson: listening for UI events after seq {latest}")
         early, self._early_changed_fields = self._early_changed_fields, []
         for field in early:
-            if self._is_ui_events_field(field, field.get("_PresetName")):
-                self._on_ui_events_value(field.get("PropertyValue"))
+            if not self._is_ui_events_field(field, field.get("_PresetName")):
+                continue
+            # UE sends a notification with the value at sending time, in the
+            # same order as its replies, so one that arrived before the
+            # baseline's reply holds nothing newer than the baseline. One
+            # with a LOWER latest_seq is simply older -- not UE's sequence
+            # restarting, which _on_ui_events_value would take it for and
+            # replay every event it holds.
+            parsed = self._parse_ui_events_value(field.get("PropertyValue"))
+            if parsed is None or parsed[0] <= self._ui_events_cursor:
+                continue
+            self._on_ui_events_value(field.get("PropertyValue"))
 
     def call_function(
         self,
