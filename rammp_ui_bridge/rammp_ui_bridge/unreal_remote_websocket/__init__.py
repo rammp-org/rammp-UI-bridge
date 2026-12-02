@@ -284,6 +284,10 @@ class UnrealRemoteWebsocket:
         # one is in flight -- see _send_fallback.
         self._fallback_pending: dict[str, tuple[str, dict[str, Any], Optional[str]]] = {}
         self._fallback_in_flight: set[str] = set()
+        # Per function, the number of the newest call_resolved_function call:
+        # a call that waited (for on-demand discovery) is dropped if a newer
+        # one for the same function came meanwhile -- see call_resolved_function.
+        self._latest_call: dict[str, int] = {}
         # (cpp_name, connection generation) pairs already warned about.
         self._fallback_warned: set[tuple[str, int]] = set()
 
@@ -791,10 +795,26 @@ class UnrealRemoteWebsocket:
         or ``self.preset``) so a resolution failure doesn't silently drop the
         call -- logs a warning either way so a persistently-unresolved
         function is visible. Runs on ``self.loop`` (fire-and-forget from the
-        caller's perspective, same as ``call_function``)."""
+        caller's perspective, same as ``call_function``).
+
+        Each call carries the whole current state, so per function the newest
+        call is the one that must land last. The first call on a connection
+        can wait for discovery while later ones go out as fallbacks; when it
+        resumes, it is dropped if a newer call for the same function came
+        meanwhile -- sent then, as an ``object.call`` after the newer fallback,
+        it would have left UE on the older state (a panel, a camera feed)
+        until that function's next call."""
 
         async def _do() -> None:
+            # Numbered here, in call order: these coroutines start on the loop
+            # in the order they were submitted.
+            number = self._latest_call[cpp_name] = self._latest_call.get(cpp_name, 0) + 1
             resolution = await self._ensure_resolved(cpp_name)
+            if number != self._latest_call.get(cpp_name):
+                logger.debug(f"call_resolved_function({cpp_name!r}): superseded while waiting, dropped")
+                return
+            # From here to the send below nothing awaits, so this call stays the
+            # newest: a pending fallback it replaces is older.
             if resolution is not None and resolution.get("object_paths"):
                 # Newer than any fallback still waiting for this function.
                 self._fallback_pending.pop(cpp_name, None)

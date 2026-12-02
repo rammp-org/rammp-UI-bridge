@@ -45,6 +45,7 @@ def _make_client(received=None):
     client._fallback_pending = {}
     client._fallback_in_flight = set()
     client._fallback_warned = set()
+    client._latest_call = {}
     client._ui_events_resolution = {"preset": "RCPS", "label": "UIEvents Json", "object_paths": [RECEIVER]}
     client._ui_events_cursor = None
     client._ui_events_baseline_generation = -1
@@ -501,4 +502,76 @@ def test_mock_posts_events_from_many_threads_in_one_order():
         assert latest == list(range(1, 201))
     finally:
         sys.setswitchinterval(switch)
+        loop.call_soon_threadsafe(loop.stop)
+
+
+def _panel_sends(sent):
+    out = []
+    for m in sent:
+        p = m["Parameters"]
+        if m["MessageName"] == "object.call":
+            out.append(("object.call", p["Parameters"].get("PanelJSON")))
+        elif m["MessageName"] == "http" and "/function/" in p["Url"]:
+            out.append(("http", p["Body"]["Parameters"].get("PanelJSON")))
+    return out
+
+
+def test_a_call_that_waited_for_discovery_does_not_land_after_a_newer_one():
+    """The first call on a connection waits for on-demand discovery while a
+    newer one goes out as a fallback. Sent when discovery finished, the older
+    call reached UE last, as an object.call, and UE kept the older panel."""
+    client = _make_client()
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    client.loop = loop
+    resolution = {
+        "UpdatePanel": {"preset": "RCPS", "display_name": "Update Panel", "function": "UpdatePanel", "object_paths": [RECEIVER]}
+    }
+
+    async def _slow_pass():
+        await asyncio.sleep(0.3)
+        client._function_resolution = dict(resolution)
+        return client._function_resolution
+
+    client._resolve_functions_pass = _slow_pass
+    sent = client.ws_client.sent
+    try:
+        client.call_resolved_function("UpdatePanel", {"PanelJSON": "A"}, fallback_display_name="Update Panel")
+        time.sleep(0.1)
+        client.call_resolved_function("UpdatePanel", {"PanelJSON": "B"}, fallback_display_name="Update Panel")
+        assert _wait(lambda: _panel_sends(sent) == [("http", "B")], 1.0)
+        fallback = sent[-1]["Parameters"]["RequestId"]
+        loop.call_soon_threadsafe(client._on_ws_message, {"RequestId": fallback, "ResponseCode": 200}, "")
+        time.sleep(0.5)  # discovery is done: A resumed, and must not be sent
+        assert _panel_sends(sent) == [("http", "B")]
+        client.call_resolved_function("UpdatePanel", {"PanelJSON": "C"}, fallback_display_name="Update Panel")
+        assert _wait(lambda: _panel_sends(sent) == [("http", "B"), ("object.call", "C")], 1.0)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+
+
+def test_superseded_calls_are_per_function():
+    """A newer call for ANOTHER function does not drop a waiting one."""
+    client = _make_client()
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    client.loop = loop
+    resolution = {
+        name: {"preset": "RCPS", "display_name": label, "function": name, "object_paths": [RECEIVER]}
+        for name, label in (("UpdatePanel", "Update Panel"), ("OpenCameraFeed", "Open Camera Feed"))
+    }
+
+    async def _slow_pass():
+        await asyncio.sleep(0.2)
+        client._function_resolution = dict(resolution)
+        return client._function_resolution
+
+    client._resolve_functions_pass = _slow_pass
+    sent = client.ws_client.sent
+    try:
+        client.call_resolved_function("UpdatePanel", {"PanelJSON": "A"}, fallback_display_name="Update Panel")
+        client.call_resolved_function("OpenCameraFeed", {}, fallback_display_name="Open Camera Feed")
+        assert _wait(lambda: any(m["MessageName"] == "object.call" and m["Parameters"]["FunctionName"] == "UpdatePanel"
+                                 for m in sent), 1.5)
+    finally:
         loop.call_soon_threadsafe(loop.stop)

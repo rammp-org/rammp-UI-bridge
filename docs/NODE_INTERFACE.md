@@ -757,7 +757,11 @@ inputs' 40/s plus the joints' 10/s outran UE's 24 replies/s: after a few seconds
 unresolved, every discovery reply arrived later than its timeout, nothing
 resolved again on that connection, and no UI event arrived (measured against
 RammpUI). Once a function resolves, its newest call goes out as `object.call`
-and any older fallback still waiting is dropped.
+and any older fallback still waiting is dropped. A call never lands after a
+newer one for the same function: the first call on a connection can wait for
+discovery while later ones go out as fallbacks, and it is dropped when it
+resumes if a newer one came meanwhile (sent then, it would have left UE on the
+older panel or camera-feed state).
 
 **Requests that need an answer** (preset discovery, the UI-event baseline) go
 through the WS `"http"` tunnel with a `RequestId`, which UE echoes at the top
