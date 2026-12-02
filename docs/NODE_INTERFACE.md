@@ -28,7 +28,7 @@ implementation-language question itself.
 | `ue_ws_port` | int | `30020` | UE Remote Control WebSocket API port |
 | `ue_preset` | string | `RCPS` | UE Remote Control preset name to register against (issue #13: the Jetson/robot-deployed UE build exposes `RCPS`, not the older `RCP_RammsBridge`; a name mismatch here doesn't fail loudly -- functions just never resolve, see `resolve_functions()`) |
 | `ue_user_input_property_label` | string | `LastUIEventJSON` | Preset property watched by the legacy property-push path (§5.1), kept for older UI builds |
-| `ue_ui_events_mode` | string | `notify` | How UI events reach the bridge (§5.1): `notify` -- UE pushes changes of the receiver's `UIEventsJson` property, nothing is polled; `poll` -- the `PollUIEvents` loop below |
+| `ue_ui_events_mode` | string | `notify` | How UI events reach the bridge (§5.1): `notify` -- UE pushes changes of the receiver's `UIEventsJson` property, nothing is polled; `poll` -- the `PollUIEvents` loop below. A launch argument and a key in both sheppy fragments. Use `poll` against the editor's PIE: there the preset watches the editor world's receiver, whose `UIEventsJson` never changes |
 | `ue_ui_event_poll_rate_hz` | double (Hz) | `15.0` | How often the bridge calls `PollUIEvents` for buffered taps, in `ue_ui_events_mode:=poll` only (§5.1) |
 | `connection_publish_period` | double (seconds) | `1.0` | Interval between connection-status publishes |
 

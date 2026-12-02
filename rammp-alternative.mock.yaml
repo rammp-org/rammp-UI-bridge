@@ -24,6 +24,7 @@ params:
   ue_stream_port: 30030
   ue_preset: "RAMMP"
   ue_log_level: "INFO"
+  ue_ui_events_mode: "notify"
   ue_user_input_property_label: "LastUIEventJSON"
   ue_ui_event_poll_rate_hz: 15.0
   connection_publish_period: 1.0

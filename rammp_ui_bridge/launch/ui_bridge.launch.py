@@ -37,6 +37,17 @@ def generate_launch_description():
                 ),
             ),
             DeclareLaunchArgument(
+                "ue_ui_events_mode",
+                default_value="notify",
+                description=(
+                    "How UE's UI events (taps, button presses) reach the bridge: "
+                    "notify -- UE pushes changes of the receiver's UIEventsJson "
+                    "property, nothing is polled; poll -- the PollUIEvents loop, the "
+                    "fallback (and the mode that works against the editor's PIE, "
+                    "where the preset watches the editor world's receiver)"
+                ),
+            ),
+            DeclareLaunchArgument(
                 "scene_camera_color_topic",
                 default_value="/scene_camera/color/image_raw",
                 description="Scene camera's raw color image topic (§3.2)",
@@ -121,6 +132,7 @@ def generate_launch_description():
                         "ue_stream_port": LaunchConfiguration("ue_stream_port"),
                         "ue_preset": LaunchConfiguration("ue_preset"),
                         "ue_log_level": LaunchConfiguration("ue_log_level"),
+                        "ue_ui_events_mode": LaunchConfiguration("ue_ui_events_mode"),
                         "scene_camera_color_topic": LaunchConfiguration(
                             "scene_camera_color_topic"
                         ),
