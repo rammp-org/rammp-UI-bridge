@@ -181,6 +181,18 @@ def panel_button_ids(panel_json: str) -> frozenset[str]:
     return frozenset(b.get("button_id", "") for b in payload.get("buttons", []) if b.get("button_id"))
 
 
+def match_offered_object_id(instance_id: str, offered_ids: frozenset[str]) -> str | None:
+    """Returns the offered ``instance_id`` that a UE tap refers to, or None.
+    Matches case-insensitively because UE can report a different case than
+    it was sent (the table arrives as ``Table_1610`` for ``table_1610``);
+    the returned ID is the offered one, so engines get back the exact ID
+    they sent."""
+    if instance_id in offered_ids:
+        return instance_id
+    folded = instance_id.casefold()
+    return next((o for o in offered_ids if o.casefold() == folded), None)
+
+
 def parse_request_json(request_json: str) -> dict[str, Any]:
     """Parses a ``RequestUserInput`` goal's or ``UpdateUserInputPanel``
     request's ``request_json`` (§3.3.2) into a plain dict -- keys present:
@@ -1328,8 +1340,10 @@ class UiBridgeNode(Node):
             if goal_state is None:
                 return False
             if cmd in ("select_object", "object_tapped"):
-                instance_id = command.get("instance_id", "")
-                if instance_id not in goal_state["object_ids"]:
+                instance_id = match_offered_object_id(
+                    command.get("instance_id", ""), goal_state["object_ids"]
+                )
+                if instance_id is None:
                     return False
                 goal_state["selected_instance_id"] = instance_id
                 goal_handle = goal_state["goal_handle"]
