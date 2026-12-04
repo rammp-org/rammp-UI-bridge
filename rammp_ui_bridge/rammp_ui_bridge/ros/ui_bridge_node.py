@@ -216,6 +216,16 @@ def object_tapped_feedback(command: dict[str, Any]) -> dict[str, Any]:
         feedback["tap_point"] = [float(point[0]), float(point[1])]
         feedback["image_size"] = [int(size[0]), int(size[1])]
     return feedback
+def match_offered_object_id(instance_id: str, offered_ids: frozenset[str]) -> str | None:
+    """Returns the offered ``instance_id`` that a UE tap refers to, or None.
+    Matches case-insensitively because UE can report a different case than
+    it was sent (the table arrives as ``Table_1610`` for ``table_1610``);
+    the returned ID is the offered one, so engines get back the exact ID
+    they sent."""
+    if instance_id in offered_ids:
+        return instance_id
+    folded = instance_id.casefold()
+    return next((o for o in offered_ids if o.casefold() == folded), None)
 
 
 def parse_request_json(request_json: str) -> dict[str, Any]:
@@ -266,7 +276,40 @@ def _quat_to_euler_zyx_deg(x: float, y: float, z: float, w: float) -> tuple[floa
     return math.degrees(roll), math.degrees(pitch), math.degrees(yaw)
 
 
-def _tf_to_ue_extrinsics(transform_stamped) -> dict[str, float]:
+# §7/issue #8: the fixed REP-103 "optical frame" rotation -- a ROS camera
+# frame's own TF frame (e.g. "scene_camera") is X-forward/Y-left/Z-up
+# ("body" convention, matching UE's +X-forward camera), but the *image*
+# frame_id a depth (or color) topic is actually stamped with is almost
+# always the sensor's OPTICAL frame instead (Z-forward/X-right/Y-down --
+# REP 103), related to the body frame by one fixed static rotation
+# (RPY -90/0/-90 deg, body->optical). Looking up TF by the image's own
+# frame_id (rather than guessing a separately-configured body frame name,
+# see ``scene_camera_tf_frame``) is the only way to get a transform that's
+# actually correct for *that* image's intrinsics/pixels, including any
+# body<->optical translation offset -- but its rotation then needs this
+# fixed correction undone before it matches the body/UE convention
+# ``_tf_to_ue_extrinsics`` otherwise assumes. Quaternion below (x, y, z,
+# w) is the inverse (optical->body) of the standard body->optical
+# rotation.
+_OPTICAL_TO_BODY_QUAT = (0.5, -0.5, 0.5, 0.5)
+
+
+def _quat_multiply(
+    q1: tuple[float, float, float, float], q2: tuple[float, float, float, float]
+) -> tuple[float, float, float, float]:
+    """Hamilton product ``q1 ⊗ q2`` of two quaternions in ROS order
+    ``(x, y, z, w)`` -- applies ``q2``'s rotation first, then ``q1``'s."""
+    x1, y1, z1, w1 = q1
+    x2, y2, z2, w2 = q2
+    return (
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    )
+
+
+def _tf_to_ue_extrinsics(transform_stamped, *, optical: bool = False) -> dict[str, float]:
     """Converts a ``geometry_msgs/TransformStamped`` (e.g. from a
     ``tf2_ros.Buffer.lookup_transform`` call) into the
     ``{"x","y","z","roll","pitch","yaw"}`` shape UE's RMSS stream metadata
@@ -274,10 +317,19 @@ def _tf_to_ue_extrinsics(transform_stamped) -> dict[str, float]:
     conversion the Gen1 prototype bridge's ``_tf_to_ue_extrinsics`` used,
     including its ROS->UE Y-axis-flip adjustment (UE's Y axis is flipped
     relative to ROS's, so the Y position and the pitch/yaw that depend on
-    it are negated)."""
+    it are negated).
+
+    ``optical=True`` (issue #8) means ``transform_stamped`` was looked up
+    against a ROS *optical*-convention frame (e.g. an image's own
+    ``header.frame_id``, typically ``*_optical_frame``) rather than a
+    body/UE-forward one -- its rotation is corrected by
+    ``_OPTICAL_TO_BODY_QUAT`` before the Y-flip/Euler conversion below."""
     t = transform_stamped.transform.translation
     r = transform_stamped.transform.rotation
-    roll_deg, pitch_deg, yaw_deg = _quat_to_euler_zyx_deg(r.x, r.y, r.z, r.w)
+    qx, qy, qz, qw = r.x, r.y, r.z, r.w
+    if optical:
+        qx, qy, qz, qw = _quat_multiply((qx, qy, qz, qw), _OPTICAL_TO_BODY_QUAT)
+    roll_deg, pitch_deg, yaw_deg = _quat_to_euler_zyx_deg(qx, qy, qz, qw)
     return {
         "x": t.x * 100.0,
         "y": -t.y * 100.0,
@@ -305,7 +357,19 @@ class UiBridgeNode(Node):
 
         self.declare_parameter("ue_host", "127.0.0.1")
         self.declare_parameter("ue_ws_port", 30020)
-        self.declare_parameter("ue_preset", "RCP_RammsBridge")
+        # issue #13: "RCPS" (not "RCP_RammsBridge") is the preset name the
+        # Jetson/robot-deployed UE build actually exposes -- the bridge's
+        # own "preset.register" WS call never fails loudly on a name
+        # mismatch, it just never resolves any functions (see
+        # resolve_functions()'s "could not resolve" warning). UE's Remote
+        # Control subsystem also accumulates every name ever registered for
+        # the lifetime of the UE process (it isn't cleared when the
+        # bridge's WS client disconnects/reconnects) -- that's why a Jetson
+        # UE instance that's previously also been connected to with the old
+        # "RCP_RammsBridge" default lists *both* names via get_presets(),
+        # while a UE process that's only ever been registered against
+        # "RCPS" (e.g. a fresh local-PC dev build) only lists that one.
+        self.declare_parameter("ue_preset", "RCPS")
         # Controls the unreal_remote_websocket/ramms_tools.streaming loggers'
         # level (see their own module docstrings/comments) -- both default to
         # INFO on import to stay quiet; set this to "DEBUG" (e.g.
@@ -328,6 +392,13 @@ class UiBridgeNode(Node):
         # property-watch path above is left running unchanged alongside
         # this -- see UnrealRemoteWebsocket's docstring.
         self.declare_parameter("ue_ui_event_poll_rate_hz", 15.0)
+        # How UE's UI events (taps, button presses) reach the bridge:
+        # "notify" (default) -- UE pushes its UIEventsJson property's changes
+        # over the preset subscription, so nothing polls and no request/reply
+        # traffic competes with the inputs going the other way (UE writes one
+        # WS message per client per frame: 24/s on the Jetson); "poll" -- the
+        # PollUIEvents loop at ue_ui_event_poll_rate_hz, as before.
+        self.declare_parameter("ue_ui_events_mode", "notify")
         self.declare_parameter("connection_publish_period", 1.0)
         # §3.2 Bridge <-> Camera: the scene camera's raw color/depth topics.
         # Depth's topic name depends on which scene_camera alternative a
@@ -353,10 +424,29 @@ class UiBridgeNode(Node):
         # hardcoded camera-mount assumption. ``tf_base_frame`` is the
         # common root every sensor frame (including this one) is ultimately
         # relative to (ROS_Specification_Gen1.5.md: "/tf ... rooted at
-        # base_link"); ``scene_camera_tf_frame`` is the scene camera's own
-        # static TF frame (same doc's sensor table: "scene_camera").
+        # base_link").
+        #
+        # issue #8: the extrinsics pose is looked up against the depth
+        # camera's own optical TF frame (normally a ROS optical-convention
+        # frame, e.g. "scene_camera_color_optical_frame") rather than a
+        # separately-configured body frame -- that's the only frame
+        # guaranteed to actually match the intrinsics/pixels being sent,
+        # including any body<->optical translation offset, and
+        # ``_tf_to_ue_extrinsics(..., optical=True)`` corrects its rotation
+        # back to UE's +X-forward camera convention. This is a hardcoded
+        # param (``scene_camera_depth_frame_id``), not read from the live
+        # depth ``Image``'s ``header.frame_id`` -- this node doesn't need
+        # to subscribe to depth at all when python-side streaming is
+        # disabled (``use_python_streaming:=false``, the C++
+        # ``rammp_ui_bridge_streaming`` node handles pixels instead), so
+        # the frame name can't depend on a message it may never receive.
+        # ``scene_camera_tf_frame`` is kept only as a manual override for a
+        # frame that's already in UE's body convention (e.g.
+        # "scene_camera" itself) -- leave it "" (default) to use
+        # ``scene_camera_depth_frame_id``.
         self.declare_parameter("tf_base_frame", "base_link")
-        self.declare_parameter("scene_camera_tf_frame", "scene_camera")
+        self.declare_parameter("scene_camera_tf_frame", "")
+        self.declare_parameter("scene_camera_depth_frame_id", "scene_camera_color_optical_frame")
         # §3.3.1/§5.2.A overlay layer: one fixed, shared topic every engine
         # publishes its own camera to -- not a per-engine topic/parameter
         # table. Only one engine can ever be *active* at a time (the
@@ -607,6 +697,7 @@ class UiBridgeNode(Node):
             user_input_callback=self._on_ue_user_input,
             user_input_property_label=self.get_parameter("ue_user_input_property_label").value,
             ui_event_poll_rate_hz=self.get_parameter("ue_ui_event_poll_rate_hz").value,
+            ui_events_mode=str(self.get_parameter("ue_ui_events_mode").value),
         )
 
         self._scene_color_sub = None
@@ -722,14 +813,30 @@ class UiBridgeNode(Node):
         on a transient lookup failure -- e.g. the camera's static
         transform not having been broadcast yet right after startup --
         same "keep stale rather than drop" convention the Gen1 prototype
-        bridge's own camera-extrinsics lookup used."""
+        bridge's own camera-extrinsics lookup used.
+
+        Looks up ``scene_camera_depth_frame_id`` (issue #8) -- a hardcoded
+        param, not the live depth ``Image``'s ``header.frame_id``, since
+        this node doesn't subscribe to depth at all when python-side
+        streaming is disabled -- normally a ROS optical-convention frame,
+        used with the optical->body correction applied, unless
+        ``scene_camera_tf_frame`` is explicitly set, in which case that
+        param overrides it and is assumed to already be in body
+        convention (no correction applied)."""
         base_frame = self.get_parameter("tf_base_frame").value
-        camera_frame = self.get_parameter("scene_camera_tf_frame").value
+        override_frame = self.get_parameter("scene_camera_tf_frame").value
+        if override_frame:
+            camera_frame, optical = override_frame, False
+        else:
+            camera_frame = self.get_parameter("scene_camera_depth_frame_id").value
+            optical = True
+        if not camera_frame:
+            return self._last_scene_camera_extrinsics
         try:
             transform = self.tf_buffer.lookup_transform(
                 base_frame, camera_frame, rclpy.time.Time(), timeout=Duration(seconds=1.0)
             )
-            extrinsics = _tf_to_ue_extrinsics(transform)
+            extrinsics = _tf_to_ue_extrinsics(transform, optical=optical)
             self._last_scene_camera_extrinsics = extrinsics
             return extrinsics
         except Exception as exc:  # tf2's own exception hierarchy, kept broad on purpose
@@ -1220,10 +1327,11 @@ class UiBridgeNode(Node):
     # ------------------------------------------------------------------
     def _on_ue_user_input(self, raw: str) -> None:
         """Invoked (on the UE WebSocket's asyncio thread) whenever UE
-        reports a tap -- either via the legacy "LastUIEventJSON" property
-        push, or via the 2026-11-04 PollUIEvents polling design (see
-        UnrealRemoteWebsocket.poll_ui_events_loop) -- both funnel through
-        this same callback. Valid UE-originated commands are
+        reports a tap -- via UIEventsJson change notifications (the default,
+        see UnrealRemoteWebsocket._on_ui_events_value), the PollUIEvents
+        polling fallback (ue_ui_events_mode:=poll), or the legacy
+        "LastUIEventJSON" property push -- all funnel through this same
+        callback, one event's JSON at a time. Valid UE-originated commands are
         ``select_object`` (legacy property-push naming) / ``object_tapped``
         (PollUIEvents naming -- same meaning, same ``instance_id`` field)
         and ``button_press``. Every tap is resolved purely against
@@ -1267,8 +1375,10 @@ class UiBridgeNode(Node):
             if goal_state is None:
                 return False
             if cmd in ("select_object", "object_tapped"):
-                instance_id = command.get("instance_id", "")
-                if instance_id not in goal_state["object_ids"]:
+                instance_id = match_offered_object_id(
+                    command.get("instance_id", ""), goal_state["object_ids"]
+                )
+                if instance_id is None:
                     return False
                 goal_state["selected_instance_id"] = instance_id
                 goal_handle = goal_state["goal_handle"]
@@ -1358,7 +1468,7 @@ class UiBridgeNode(Node):
         def _to_ue_object(o: dict[str, Any]) -> dict[str, Any]:
             box = list(o.get("box", (0.0, 0.0, 0.0, 0.0)))
             centroid = self._object_centroid(o, box)
-            return {
+            ue_object: dict[str, Any] = {
                 "instance_id": o.get("instance_id", ""),
                 "perception_class": o.get("perception_class", ""),
                 # UE's FDetectedObject.box is a built-in FVector4 property.
@@ -1380,7 +1490,44 @@ class UiBridgeNode(Node):
                 "centroid": dict(zip("XY", centroid)),
                 "source": o.get("source", ""),
             }
-
+            # issue #7: optional 3D info -- "pose"/"size"/"pose_frame_id"
+            # keys, caller-supplied (e.g. _browse_objects_list), camera-
+            # relative (pose_frame_id is typically a scene-camera optical
+            # frame, i.e. ObjectDetections.header.frame_id). Sent straight
+            # through to UE as position_m/orientation, with
+            # frame="camera" -- UE itself applies the camera->world
+            # transform on its side (it already knows the scene camera's
+            # own extrinsics, pushed separately -- see §7/issue #8), so
+            # this bridge does not look anything up via TF for this.
+            # Omitted entirely -- not sent as zeros -- when there's no
+            # pose, per USER_INPUT_JSON_SCHEMA.md §3's "absent = unknown"
+            # convention.
+            pose = o.get("pose")
+            if pose:
+                ue_object["position_m"] = {
+                    "X": pose.get("x", 0.0),
+                    "Y": pose.get("y", 0.0),
+                    "Z": pose.get("z", 0.0),
+                }
+                ue_object["orientation"] = {
+                    "X": pose.get("qx", 0.0),
+                    "Y": pose.get("qy", 0.0),
+                    "Z": pose.get("qz", 0.0),
+                    "W": pose.get("qw", 1.0),
+                }
+                ue_object["frame"] = "camera"
+                size = o.get("size")
+                if size:
+                    ue_object["size_m"] = {
+                        "X": size.get("x", 0.0),
+                        "Y": size.get("y", 0.0),
+                        "Z": size.get("z", 0.0),
+                    }
+                last_seen = o.get("last_seen")
+                if last_seen is not None:
+                    elapsed = self.get_clock().now().nanoseconds * 1e-9 - last_seen
+                    ue_object["time_since_detection_s"] = max(0.0, elapsed)
+            return ue_object
         ue_objects = [_to_ue_object(o) for o in objects]
         # If every object shares one source, surface it as the top-level
         # stream_id too (UE's RammsBridgeSubsystem::OnDetectedObjectsJson
@@ -1422,16 +1569,17 @@ class UiBridgeNode(Node):
         # that hasn't resolved yet. The argument name is still matched
         # against the UFUNCTION's own parameter name ("DetectedObjectsJSON"),
         # not its DisplayName, either way.
+        detected_objects_json = json.dumps(
+            {
+                "stream_id": stream_id,
+                "selected_instance_id": selected_instance_id,
+                "objects": ue_objects,
+            }
+        )
         self.ue.call_resolved_function(
             "UpdateDetectedObjects",
             {
-                "DetectedObjectsJSON": json.dumps(
-                    {
-                        "stream_id": stream_id,
-                        "selected_instance_id": selected_instance_id,
-                        "objects": ue_objects,
-                    }
-                ),
+                "DetectedObjectsJSON": detected_objects_json,
             },
             fallback_display_name="Update Detected Objects",
         )
