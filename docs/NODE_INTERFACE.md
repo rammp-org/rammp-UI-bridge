@@ -998,8 +998,9 @@ not two interchangeable sources:
     ending in `compressed` is a `sensor_msgs/CompressedImage` (JPEG or PNG),
     any other a raw `sensor_msgs/Image` (`bgr8`, `rgb8`, `bgra8`, `rgba8`,
     `mono8`). `forward_fisheye_cameras:=false` subscribes to none of them.
-  - **Channels and ids:** channel `fisheye_channel_base` (default 10) + the
-    camera's index in the list; `stream_id` `camera/<name>/color`, `group`
+  - **Channels and ids:** channel `fisheye_channel_base` (default 10; 0-2,
+    the scene camera's and overlay's, is refused and no fisheye is forwarded)
+    + the camera's index in the list; `stream_id` `camera/<name>/color`, `group`
     `camera/<name>`, `role` `color`, `name` e.g. "Fisheye front left" -- the
     ids `ramms-bag play` gives the same cameras.
   - **Pixels:** RammsUI's stream sink takes raw pixels only, so each frame is

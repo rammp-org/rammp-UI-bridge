@@ -713,9 +713,13 @@ private:
       return;
     }
     if (channel_base <= kOverlayColorChannel && !wanted.empty()) {
-      RCLCPP_WARN(
-        this->get_logger(), "fisheye_channel_base %ld overlaps the scene camera's and overlay's "
-        "channels (0-2)", static_cast<long>(channel_base));
+      // Frames wait per channel (FairFrameQueue), so a fisheye on channel 0-2
+      // would replace the scene camera's or overlay's queued frames.
+      RCLCPP_ERROR(
+        this->get_logger(), "fisheye_channel_base %ld would put fisheyes on the scene camera's "
+        "and overlay's channels (0-2); fisheye cameras are not forwarded",
+        static_cast<long>(channel_base));
+      return;
     }
 
     for (std::size_t i = 0; i < wanted.size(); ++i) {
