@@ -18,10 +18,22 @@
 // with use_python_camera_streaming:=false alongside this node so neither
 // forwards a frame to UE twice (that flag also stops ui_bridge_node from
 // subscribing to any camera topic at all -- see its own docstring).
+//
+// It also forwards the chair's fisheye cameras (fisheye_cameras, default the
+// six GMSL fisheyes), each on its own channel from fisheye_channel_base
+// (camera/<name>/color), with its lens -- the CameraInfo's equidistant model
+// and D, which RammsUI projects through -- and its pose from TF. They publish
+// JPEG (sensor_msgs/CompressedImage), sent as it is (fisheye_send_compressed,
+// the default): about 110 KB a frame instead of 4 MB of BGRA, which
+// RammsStreaming's sink decodes off UE's game thread. With it false -- for a
+// RammsUI whose sink cannot decode JPEG -- each camera's thread decodes its
+// newest frame to BGRA8 here instead; see FisheyeCamera below.
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -35,7 +47,9 @@
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <std_msgs/msg/header.hpp>
 #include <tf2/exceptions.h>
 #include <tf2/time.h>
 #include <tf2_ros/buffer.h>
@@ -45,6 +59,7 @@
 #include <rammp_common_interfaces/srv/release_control.hpp>
 #include <rammp_ui_bridge_interfaces/msg/engine_overlay_image.hpp>
 
+#include "rammp_ui_bridge_streaming/camera_frames.hpp"
 #include "rammp_ui_bridge_streaming/stream_sender.hpp"
 
 namespace rammp_ui_bridge_streaming
@@ -64,6 +79,16 @@ const char kOverlayColorStreamId[] = "engine/overlay";
 const char kSceneGroup[] = "camera/scene";
 const char kOverlayGroup[] = "overlay";
 
+// The chair's six GMSL fisheyes (rammp-deployments' sheppy-manifest.yaml):
+// /<name>/image_raw/compressed and /<name>/camera_info, frames <name> and
+// <name>_optical_frame. Each goes out on its own channel, from
+// fisheye_channel_base in this order, as camera/<name>/color in group
+// camera/<name> -- the ids ramms-tools' bag player gives the same cameras.
+const std::vector<std::string> kDefaultFisheyeCameras{
+  "fisheye_front_left", "fisheye_front_right", "fisheye_side_left",
+  "fisheye_side_right", "fisheye_rear_left", "fisheye_rear_right"};
+constexpr int kDefaultFisheyeChannelBase = 10;
+
 using TokenArray = std::array<uint8_t, 16>;
 const TokenArray kZeroToken{};
 
@@ -72,73 +97,32 @@ bool is_uint16_depth_encoding(const std::string & encoding)
   return encoding == "16UC1" || encoding == "mono16";
 }
 
-// Quaternion -> Euler(roll,pitch,yaw) in degrees, ZYX extraction order --
-// hand-ported from ui_bridge_node.py's _quat_to_euler_zyx_deg (itself a
-// scipy-free port of the Gen1 prototype bridge's rotation_matrix_to_euler_zyx).
-// Must stay numerically identical between the Python and C++ sides.
-struct EulerDeg
-{
-  double roll{0.0};
-  double pitch{0.0};
-  double yaw{0.0};
-};
-
-EulerDeg quat_to_euler_zyx_deg(double x, double y, double z, double w)
-{
-  // Quaternion -> 3x3 rotation matrix (only the entries ZYX extraction
-  // actually needs).
-  const double r00 = 1.0 - 2.0 * (y * y + z * z);
-  const double r01 = 2.0 * (x * y - z * w);
-  const double r10 = 2.0 * (x * y + z * w);
-  const double r11 = 1.0 - 2.0 * (x * x + z * z);
-  const double r20 = 2.0 * (x * z - y * w);
-  const double r21 = 2.0 * (y * z + x * w);
-  const double r22 = 1.0 - 2.0 * (x * x + y * y);
-
-  constexpr double kEpsilon = 1e-8;
-  const double sy = -r20;
-  EulerDeg euler;
-  if (std::abs(sy) >= 1.0 - kEpsilon) {
-    // Gimbal lock: pitch is +/-90 degrees, roll/yaw become coupled -- fold
-    // the remaining rotation into yaw, roll fixed to 0 (same convention as
-    // the Python/Gen1 reference implementations).
-    const double pitch = std::copysign(M_PI / 2.0, sy);
-    const double yaw = std::atan2(-r01, r11);
-    euler.roll = 0.0;
-    euler.pitch = pitch * 180.0 / M_PI;
-    euler.yaw = yaw * 180.0 / M_PI;
-  } else {
-    const double pitch = std::asin(sy);
-    const double roll = std::atan2(r21, r22);
-    const double yaw = std::atan2(r10, r00);
-    euler.roll = roll * 180.0 / M_PI;
-    euler.pitch = pitch * 180.0 / M_PI;
-    euler.yaw = yaw * 180.0 / M_PI;
-  }
-  return euler;
-}
-
 // TransformStamped -> UE-space extrinsics: meters->centimeters, Y position
 // negated, pitch/yaw negated (UE's Y axis is flipped vs ROS; roll is NOT
 // negated) -- same sign convention as ui_bridge_node.py's
-// _tf_to_ue_extrinsics / the Gen1 prototype bridge's _tf_to_ue_extrinsics.
-// Must stay identical between the Python and C++ sides.
+// _tf_to_ue_extrinsics / the Gen1 prototype bridge's _tf_to_ue_extrinsics,
+// via camera_frames' pose_to_ue_extrinsics (the Z-Y-X Euler extraction it
+// uses must stay numerically identical to the Python side's). `optical`: the
+// transform is an optical frame's (an image's own frame_id), turned to the
+// body frame UE's cameras face along first.
 StreamMeta::Extrinsics tf_to_ue_extrinsics(
-  const geometry_msgs::msg::TransformStamped & transform)
+  const geometry_msgs::msg::TransformStamped & transform, bool optical = false)
 {
   const auto & t = transform.transform.translation;
   const auto & q = transform.transform.rotation;
-  const EulerDeg euler = quat_to_euler_zyx_deg(q.x, q.y, q.z, q.w);
+  return pose_to_ue_extrinsics(t.x, t.y, t.z, Quat{q.x, q.y, q.z, q.w}, optical);
+}
 
-  StreamMeta::Extrinsics extrinsics;
-  extrinsics.x = t.x * 100.0;
-  extrinsics.y = -(t.y * 100.0);
-  extrinsics.z = t.z * 100.0;
-  extrinsics.roll = euler.roll;
-  extrinsics.pitch = -euler.pitch;
-  extrinsics.yaw = -euler.yaw;
-  extrinsics.space = "relative";
-  return extrinsics;
+// The scene camera's intrinsics: K's four values, no lens -- its frames go
+// out exactly as before the fisheyes.
+StreamMeta::Intrinsics pinhole_intrinsics(double fx, double fy, double cx, double cy)
+{
+  StreamMeta::Intrinsics intrinsics;
+  intrinsics.fx = fx;
+  intrinsics.fy = fy;
+  intrinsics.cx = cx;
+  intrinsics.cy = cy;
+  return intrinsics;
 }
 
 // Synthetic placeholder intrinsics (§7 fallback) -- a simple pinhole model
@@ -246,6 +230,26 @@ public:
     // ui_bridge_node's validated republish.
     this->declare_parameter<std::string>(
       "engine_overlay_topic", "/engine_overlay/image_raw");
+    // Fisheye cameras -- see FisheyeCamera. Each name's topics are these
+    // patterns with {name} replaced; an image topic ending in "compressed" is
+    // a sensor_msgs/CompressedImage (JPEG/PNG), any other a raw
+    // sensor_msgs/Image. Their frames are sent at most fisheye_max_fps a
+    // second each (<= 0: every frame; the cameras run at 30). A compressed
+    // frame is sent as it is when fisheye_send_compressed is true (RammsUI's
+    // sink decodes it; needs ramms-streaming's JPEG support), else decoded
+    // here and sent as BGRA8 scaled by fisheye_scale (1.0: as published,
+    // 1280x800), as raw frames always are. A frame is only
+    // sent once its CameraInfo has arrived: a fisheye's image without its
+    // lens would be projected as a pinhole one, everywhere wrong but the
+    // middle.
+    this->declare_parameter<bool>("forward_fisheye_cameras", true);
+    this->declare_parameter<std::vector<std::string>>("fisheye_cameras", kDefaultFisheyeCameras);
+    this->declare_parameter<std::string>("fisheye_image_topic", "/{name}/image_raw/compressed");
+    this->declare_parameter<std::string>("fisheye_camera_info_topic", "/{name}/camera_info");
+    this->declare_parameter<double>("fisheye_max_fps", 10.0);
+    this->declare_parameter<double>("fisheye_scale", 1.0);
+    this->declare_parameter<bool>("fisheye_send_compressed", true);
+    this->declare_parameter<int>("fisheye_channel_base", kDefaultFisheyeChannelBase);
 
     const auto ue_host = this->get_parameter("ue_host").as_string();
     const auto ue_stream_port =
@@ -307,6 +311,8 @@ public:
         on_release_control(request, response);
       });
 
+    create_fisheye_cameras(qos);
+
     reconnect_shutdown_ = false;
     reconnect_thread_ = std::thread(&CameraStreamNode::reconnect_loop, this);
 
@@ -322,6 +328,7 @@ public:
 
   ~CameraStreamNode() override
   {
+    stop_fisheye_workers();
     reconnect_shutdown_ = true;
     if (reconnect_thread_.joinable()) {
       reconnect_thread_.join();
@@ -411,7 +418,7 @@ private:
       std::lock_guard<std::mutex> lock(camera_info_mutex_);
       if (latest_scene_color_camera_info_) {
         const auto & k = latest_scene_color_camera_info_->k;
-        intrinsics = StreamMeta::Intrinsics{k[0], k[4], k[2], k[5]};
+        intrinsics = pinhole_intrinsics(k[0], k[4], k[2], k[5]);
       }
     }
     std::optional<StreamMeta::Extrinsics> transform = lookup_scene_camera_extrinsics();
@@ -485,7 +492,7 @@ private:
       std::lock_guard<std::mutex> lock(camera_info_mutex_);
       if (latest_scene_depth_camera_info_) {
         const auto & k = latest_scene_depth_camera_info_->k;
-        intrinsics = StreamMeta::Intrinsics{k[0], k[4], k[2], k[5]};
+        intrinsics = pinhole_intrinsics(k[0], k[4], k[2], k[5]);
       }
     }
     std::optional<StreamMeta::Extrinsics> transform = lookup_scene_camera_extrinsics();
@@ -639,6 +646,358 @@ private:
     }
   }
 
+  // --------------------------------------------------------------------
+  // Fisheye cameras. Each has its own subscriptions and a worker thread: the
+  // subscription callback (on the executor, alongside the scene camera and
+  // the overlay) only keeps the newest frame that passes the camera's
+  // fisheye_max_fps, and the worker decodes it to BGRA8, attaches the lens
+  // and pose, and hands it to the sender. A frame that arrives while the
+  // previous one is still waiting replaces it, so a slow decode drops frames
+  // rather than falling behind. Decoding a 1280x800 JPEG takes a few ms; six
+  // of them on the executor thread would hold up the scene camera.
+  // --------------------------------------------------------------------
+  struct FisheyeCamera
+  {
+    std::string name;
+    std::string display_name;
+    std::string stream_id;
+    std::string group;
+    uint16_t channel{0};
+    std::string image_topic;
+    std::string info_topic;
+    bool compressed{true};
+
+    rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_sub;
+    rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr raw_sub;
+    rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub;
+
+    // Guarded by mutex: written by the subscription callbacks, taken by the worker.
+    std::mutex mutex;
+    std::condition_variable wake;
+    FrameThrottle throttle;
+    sensor_msgs::msg::CompressedImage::ConstSharedPtr pending_compressed;
+    sensor_msgs::msg::Image::ConstSharedPtr pending_raw;
+    sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
+    uint64_t replaced{0};  // frames dropped for a newer one before the worker took them
+
+    // The worker's own.
+    std::thread worker;
+    std::optional<StreamMeta::Extrinsics> last_extrinsics;
+    uint64_t sent{0};
+    std::string last_problem;  // so each problem is logged once, not every frame
+  };
+
+  void create_fisheye_cameras(const rclcpp::QoS & qos)
+  {
+    if (!this->get_parameter("forward_fisheye_cameras").as_bool()) {
+      RCLCPP_INFO(this->get_logger(), "fisheye cameras: not forwarded (forward_fisheye_cameras is false)");
+      return;
+    }
+    fisheye_scale_ = this->get_parameter("fisheye_scale").as_double();
+    if (!(fisheye_scale_ > 0.0) || !std::isfinite(fisheye_scale_)) {
+      RCLCPP_WARN(
+        this->get_logger(), "fisheye_scale %f is not a number greater than 0; using 1.0",
+        fisheye_scale_);
+      fisheye_scale_ = 1.0;
+    }
+    fisheye_send_compressed_ = this->get_parameter("fisheye_send_compressed").as_bool();
+    const double max_fps = this->get_parameter("fisheye_max_fps").as_double();
+    const auto image_pattern = this->get_parameter("fisheye_image_topic").as_string();
+    const auto info_pattern = this->get_parameter("fisheye_camera_info_topic").as_string();
+    const auto names = this->get_parameter("fisheye_cameras").as_string_array();
+    const int64_t channel_base = this->get_parameter("fisheye_channel_base").as_int();
+
+    std::vector<std::string> wanted;
+    for (const auto & name : names) {
+      if (!name.empty()) {
+        wanted.push_back(name);
+      }
+    }
+    if (channel_base < 0 || channel_base + static_cast<int64_t>(wanted.size()) > 65536) {
+      RCLCPP_ERROR(
+        this->get_logger(), "fisheye_channel_base %ld leaves no room for %zu channels; "
+        "fisheye cameras are not forwarded", static_cast<long>(channel_base), wanted.size());
+      return;
+    }
+    if (channel_base <= kOverlayColorChannel && !wanted.empty()) {
+      // Frames wait per channel (FairFrameQueue), so a fisheye on channel 0-2
+      // would replace the scene camera's or overlay's queued frames.
+      RCLCPP_ERROR(
+        this->get_logger(), "fisheye_channel_base %ld would put fisheyes on the scene camera's "
+        "and overlay's channels (0-2); fisheye cameras are not forwarded",
+        static_cast<long>(channel_base));
+      return;
+    }
+
+    for (std::size_t i = 0; i < wanted.size(); ++i) {
+      auto cam = std::make_unique<FisheyeCamera>();
+      cam->name = wanted[i];
+      cam->display_name = display_name_for(cam->name);
+      cam->stream_id = "camera/" + cam->name + "/color";
+      cam->group = "camera/" + cam->name;
+      cam->channel = static_cast<uint16_t>(channel_base + static_cast<int64_t>(i));
+      cam->image_topic = expand_camera_topic(image_pattern, cam->name);
+      cam->info_topic = expand_camera_topic(info_pattern, cam->name);
+      const std::string suffix = "compressed";
+      cam->compressed = cam->image_topic.size() >= suffix.size() &&
+        cam->image_topic.compare(
+        cam->image_topic.size() - suffix.size(), suffix.size(), suffix) == 0;
+      cam->throttle = FrameThrottle(max_fps);
+
+      FisheyeCamera * raw_cam = cam.get();
+      if (cam->compressed) {
+        cam->compressed_sub = this->create_subscription<sensor_msgs::msg::CompressedImage>(
+          cam->image_topic, qos,
+          [this, raw_cam](sensor_msgs::msg::CompressedImage::ConstSharedPtr msg) {
+            on_fisheye_frame(*raw_cam, std::move(msg), nullptr);
+          });
+      } else {
+        cam->raw_sub = this->create_subscription<sensor_msgs::msg::Image>(
+          cam->image_topic, qos,
+          [this, raw_cam](sensor_msgs::msg::Image::ConstSharedPtr msg) {
+            on_fisheye_frame(*raw_cam, nullptr, std::move(msg));
+          });
+      }
+      cam->info_sub = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+        cam->info_topic, qos,
+        [raw_cam](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
+          std::lock_guard<std::mutex> lock(raw_cam->mutex);
+          raw_cam->info = std::move(msg);
+        });
+      cam->worker = std::thread(&CameraStreamNode::fisheye_worker, this, raw_cam);
+
+      RCLCPP_INFO(
+        this->get_logger(), "fisheye %s: '%s' (%s) + '%s' -> channel %u stream_id='%s'",
+        cam->name.c_str(), cam->image_topic.c_str(), cam->compressed ? "compressed" : "raw",
+        cam->info_topic.c_str(), cam->channel, cam->stream_id.c_str());
+      fisheyes_.push_back(std::move(cam));
+    }
+    if (!fisheyes_.empty()) {
+      RCLCPP_INFO(
+        this->get_logger(), "fisheye cameras: %zu, at most %.1f fps each (0 = every frame); %s",
+        fisheyes_.size(), max_fps, fisheye_send_compressed_ ?
+        "compressed frames sent as they are (RammsUI decodes them), raw ones as bgra8" :
+        "decoded here, sent as bgra8");
+      if (fisheye_send_compressed_ && fisheye_scale_ != 1.0) {
+        RCLCPP_WARN(
+          this->get_logger(), "fisheye_scale %.3f applies only to frames decoded here: compressed "
+          "frames go out at their own size (fisheye_send_compressed is true)", fisheye_scale_);
+      }
+    }
+  }
+
+  void on_fisheye_frame(
+    FisheyeCamera & cam, sensor_msgs::msg::CompressedImage::ConstSharedPtr compressed,
+    sensor_msgs::msg::Image::ConstSharedPtr raw)
+  {
+    std::lock_guard<std::mutex> lock(cam.mutex);
+    if (!cam.throttle.accept(FrameThrottle::Clock::now())) {
+      return;
+    }
+    if (cam.pending_compressed || cam.pending_raw) {
+      ++cam.replaced;
+    }
+    cam.pending_compressed = std::move(compressed);
+    cam.pending_raw = std::move(raw);
+    cam.wake.notify_one();
+  }
+
+  void fisheye_worker(FisheyeCamera * cam)
+  {
+    while (true) {
+      sensor_msgs::msg::CompressedImage::ConstSharedPtr compressed;
+      sensor_msgs::msg::Image::ConstSharedPtr raw;
+      sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
+      uint64_t replaced = 0;
+      {
+        std::unique_lock<std::mutex> lock(cam->mutex);
+        cam->wake.wait(
+          lock, [this, cam] {
+            return fisheye_shutdown_.load() || cam->pending_compressed || cam->pending_raw;
+          });
+        if (fisheye_shutdown_.load()) {
+          return;
+        }
+        compressed = std::move(cam->pending_compressed);
+        cam->pending_compressed.reset();
+        raw = std::move(cam->pending_raw);
+        cam->pending_raw.reset();
+        info = cam->info;
+        replaced = cam->replaced;
+      }
+      try {
+        forward_fisheye(*cam, compressed, raw, info, replaced);
+      } catch (const std::exception & exc) {
+        fisheye_problem(*cam, std::string("failed to forward a frame: ") + exc.what());
+      }
+    }
+  }
+
+  /// Logs a camera's problem once (until a different one, or a sent frame).
+  void fisheye_problem(FisheyeCamera & cam, const std::string & problem)
+  {
+    if (problem != cam.last_problem) {
+      RCLCPP_WARN(this->get_logger(), "fisheye %s: %s", cam.name.c_str(), problem.c_str());
+      cam.last_problem = problem;
+    }
+  }
+
+  void forward_fisheye(
+    FisheyeCamera & cam, const sensor_msgs::msg::CompressedImage::ConstSharedPtr & compressed,
+    const sensor_msgs::msg::Image::ConstSharedPtr & raw,
+    const sensor_msgs::msg::CameraInfo::ConstSharedPtr & info, uint64_t replaced)
+  {
+    if (!sender_->is_connected()) {
+      return;  // nothing to decode for
+    }
+    if (!info) {
+      fisheye_problem(
+        cam, "no CameraInfo on '" + cam.info_topic + "' yet; its frames wait for it (without "
+        "its lens RammsUI would project the fisheye as a pinhole)");
+      return;
+    }
+    if (compressed && fisheye_send_compressed_) {
+      forward_fisheye_compressed(cam, *compressed, *info, replaced);
+      return;
+    }
+    const DecodeResult decoded = compressed ?
+      decode_compressed_to_bgra(
+      compressed->format, compressed->data.data(), compressed->data.size(), fisheye_scale_) :
+      convert_raw_to_bgra(
+      raw->encoding, raw->data.data(), raw->data.size(), raw->width, raw->height, raw->step,
+      fisheye_scale_);
+    if (!decoded.image) {
+      fisheye_problem(cam, decoded.error + "; not sent");
+      return;
+    }
+    const BgraImage & image = *decoded.image;
+
+    std::array<double, 9> k{};
+    std::copy(info->k.begin(), info->k.end(), k.begin());
+    const auto intrinsics = scaled_intrinsics(
+      k, info->d, info->distortion_model, info->width, info->height, image.width, image.height);
+    if (!intrinsics) {
+      fisheye_problem(
+        cam, "its CameraInfo (" + std::to_string(info->width) + "x" +
+        std::to_string(info->height) + ", fx " + std::to_string(info->k[0]) +
+        ") does not describe its " + std::to_string(image.width) + "x" +
+        std::to_string(image.height) + " frames; not sent");
+      return;
+    }
+
+    const auto & header = compressed ? compressed->header : raw->header;
+    const StreamMeta meta = fisheye_meta(cam, header, *intrinsics);
+    sender_->send_image(
+      cam.channel, image.data.data(), image.data.size(), image.width, image.height, "bgra8", meta);
+    fisheye_sent(cam, "bgra8", image.width, image.height, *intrinsics, replaced);
+  }
+
+  /// A compressed frame sent as it is: its size read from its own header bytes
+  /// (no decode), the intrinsics checked against and scaled to that size.
+  void forward_fisheye_compressed(
+    FisheyeCamera & cam, const sensor_msgs::msg::CompressedImage & frame,
+    const sensor_msgs::msg::CameraInfo & info, uint64_t replaced)
+  {
+    const auto image = read_compressed_image_info(frame.data.data(), frame.data.size());
+    if (!image) {
+      fisheye_problem(cam, "a '" + frame.format + "' frame that is not a JPEG or PNG image; not sent");
+      return;
+    }
+    std::array<double, 9> k{};
+    std::copy(info.k.begin(), info.k.end(), k.begin());
+    const auto intrinsics = scaled_intrinsics(
+      k, info.d, info.distortion_model, info.width, info.height, image->width, image->height);
+    if (!intrinsics) {
+      fisheye_problem(
+        cam, "its CameraInfo (" + std::to_string(info.width) + "x" + std::to_string(info.height) +
+        ", fx " + std::to_string(info.k[0]) + ") does not describe its " +
+        std::to_string(image->width) + "x" + std::to_string(image->height) + " frames; not sent");
+      return;
+    }
+    const StreamMeta meta = fisheye_meta(cam, frame.header, *intrinsics);
+    sender_->send_compressed_image(
+      cam.channel, frame.data.data(), frame.data.size(), image->width, image->height, image->codec,
+      meta);
+    fisheye_sent(
+      cam, image->codec == Compression::kPng ? "png" : "jpeg", image->width, image->height,
+      *intrinsics, replaced);
+  }
+
+  /// The frame's metadata: ids, the lens, and the pose of the frame it is
+  /// stamped in -- an optical one (REP 103), turned to the body frame. TF is
+  /// not waited for: the mounts are static, and a frame with none goes out
+  /// without a pose rather than holding up the camera.
+  StreamMeta fisheye_meta(
+    FisheyeCamera & cam, const std_msgs::msg::Header & header,
+    const StreamMeta::Intrinsics & intrinsics)
+  {
+    const std::string frame = header.frame_id.empty() ? cam.name + "_optical_frame" : header.frame_id;
+    try {
+      const auto transform = tf_buffer_->lookupTransform(
+        tf_base_frame_, frame, tf2::TimePointZero, tf2::durationFromSec(0.0));
+      cam.last_extrinsics = tf_to_ue_extrinsics(transform, true);
+    } catch (const tf2::TransformException & exc) {
+      if (!cam.last_extrinsics) {
+        fisheye_problem(
+          cam, "no pose for '" + frame + "' in '" + tf_base_frame_ + "' (" + exc.what() +
+          "); sent without one, so RammsUI does not project it");
+      }
+    }
+    StreamMeta meta;
+    meta.group = cam.group;
+    meta.role = "color";
+    meta.stream_id = cam.stream_id;
+    meta.name = cam.display_name;
+    meta.intrinsics = intrinsics;
+    meta.transform = cam.last_extrinsics;
+    return meta;
+  }
+
+  void fisheye_sent(
+    FisheyeCamera & cam, const char * fmt, uint32_t width, uint32_t height,
+    const StreamMeta::Intrinsics & intrinsics, uint64_t replaced)
+  {
+    ++cam.sent;
+    if (cam.last_extrinsics) {
+      cam.last_problem.clear();
+    }
+    if (cam.sent == 1 || cam.sent % 300 == 0) {
+      RCLCPP_INFO(
+        this->get_logger(),
+        "fisheye %s frame #%lu: channel=%u stream_id='%s' %ux%u %s lens=%s "
+        "fx=%.2f fy=%.2f cx=%.2f cy=%.2f pose=%s (replaced before sending: %lu)",
+        cam.name.c_str(), static_cast<unsigned long>(cam.sent), cam.channel,
+        cam.stream_id.c_str(), width, height, fmt,
+        intrinsics.distortion_model.empty() ? "pinhole" : intrinsics.distortion_model.c_str(),
+        intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy,
+        cam.last_extrinsics ? "present" : "MISSING", static_cast<unsigned long>(replaced));
+      if (cam.last_extrinsics) {
+        const auto & t = *cam.last_extrinsics;
+        RCLCPP_INFO(
+          this->get_logger(),
+          "  transform (%s): x=%.3f y=%.3f z=%.3f roll=%.3f pitch=%.3f yaw=%.3f",
+          t.space.c_str(), t.x, t.y, t.z, t.roll, t.pitch, t.yaw);
+      }
+    }
+  }
+
+  void stop_fisheye_workers()
+  {
+    fisheye_shutdown_ = true;
+    for (auto & cam : fisheyes_) {
+      {
+        // Taken so a worker between checking the flag and waiting cannot miss the wake-up.
+        std::lock_guard<std::mutex> lock(cam->mutex);
+      }
+      cam->wake.notify_all();
+    }
+    for (auto & cam : fisheyes_) {
+      if (cam->worker.joinable()) {
+        cam->worker.join();
+      }
+    }
+  }
+
   void reconnect_loop()
   {
     while (!reconnect_shutdown_.load()) {
@@ -692,6 +1051,11 @@ private:
   std::atomic<uint64_t> scene_color_frame_count_{0};
   std::atomic<uint64_t> scene_depth_frame_count_{0};
   std::atomic<uint64_t> overlay_frame_count_{0};
+
+  std::vector<std::unique_ptr<FisheyeCamera>> fisheyes_;
+  std::atomic<bool> fisheye_shutdown_{false};
+  double fisheye_scale_{1.0};
+  bool fisheye_send_compressed_{true};
 
   rclcpp::Service<rammp_common_interfaces::srv::AcquireControl>::SharedPtr acquire_control_srv_;
   rclcpp::Service<rammp_common_interfaces::srv::ReleaseControl>::SharedPtr release_control_srv_;

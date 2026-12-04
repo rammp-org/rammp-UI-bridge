@@ -983,6 +983,71 @@ not two interchangeable sources:
   real engine publishes to it yet, so this has only been exercised with
   synthetic test traffic, not a real wrist camera.
 
+- **Fisheye layer -- the chair's fisheye cameras, always streaming
+  (`camera_stream_node` only).** RammsUI projects these around the chair
+  (its ellipsoid and plane projections), each through its own lens and pose;
+  they are not shown as a camera view. **Implemented** in
+  `rammp_ui_bridge_streaming`'s `camera_stream_node` (the C++ forwarder the
+  robot runs, below), not in `ui_bridge_node`'s Python forwarding.
+  - **Which cameras:** `fisheye_cameras` (string array, default the six GMSL
+    fisheyes `fisheye_front_left`, `fisheye_front_right`,
+    `fisheye_side_left`, `fisheye_side_right`, `fisheye_rear_left`,
+    `fisheye_rear_right`); each name's topics are `fisheye_image_topic`
+    (default `/{name}/image_raw/compressed`) and `fisheye_camera_info_topic`
+    (default `/{name}/camera_info`) with `{name}` replaced. An image topic
+    ending in `compressed` is a `sensor_msgs/CompressedImage` (JPEG or PNG),
+    any other a raw `sensor_msgs/Image` (`bgr8`, `rgb8`, `bgra8`, `rgba8`,
+    `mono8`). `forward_fisheye_cameras:=false` subscribes to none of them.
+  - **Channels and ids:** channel `fisheye_channel_base` (default 10; 0-2,
+    the scene camera's and overlay's, is refused and no fisheye is forwarded)
+    + the camera's index in the list; `stream_id` `camera/<name>/color`, `group`
+    `camera/<name>`, `role` `color`, `name` e.g. "Fisheye front left" -- the
+    ids `ramms-bag play` gives the same cameras.
+  - **Pixels:** with `fisheye_send_compressed` (default true) a
+    `CompressedImage` frame is sent as it is -- its JPEG (or PNG) bytes, about
+    110 KB a 1280x800 frame, as `IMAGE_DATA` with the RMSS compression flag
+    (`FLAG_COMPRESSED`, codec JPEG/PNG) and `fmt` `"jpeg"`/`"png"`, `w`/`h`
+    read from the image's own header (no decode) -- and RammsStreaming's sink
+    decodes it, off UE's game thread, into the same BGRA8 texture a raw frame
+    makes. That needs ramms-streaming's JPEG/PNG sink support
+    (rammp-org/ramms-streaming#13); an older sink drops such frames as an
+    unknown format. With it false, or for a raw `Image` topic, the frame is
+    decoded here (OpenCV) and sent as `bgra8` (about 4 MB a frame), resized by
+    `fisheye_scale` (default 1.0: as published, 1280x800), which applies only
+    to frames decoded here. Each camera has a thread of its own, so the
+    executor that serves the scene camera and the overlay only ever stores a
+    message pointer; a frame that arrives before the previous one was taken
+    replaces it.
+    `fisheye_max_fps` (default 10; the cameras publish 30; <= 0 sends every
+    frame) is applied before decoding. Every stream shares the one RMSS
+    connection, so the sender's queue keeps the frames waiting per channel
+    (`FairFrameQueue`: the newest frame of a channel replaces its older one,
+    and channels take turns) -- a burst of fisheye frames cannot evict the
+    scene camera's, as `ramms_tools`' single four-frame queue would.
+  - **`metadata.intrinsics`:** the `CameraInfo`'s K, scaled to the frame
+    actually sent (`fx * s`, `(cx + 0.5) * s - 0.5`), plus `distortion_model`
+    and `d` as the `CameraInfo` has them (`equidistant` and four
+    Kannala-Brandt coefficients for these cameras) -- RammsUI's
+    `RammsStreamCameraBridge` reads them and projects an equidistant camera
+    through `r = f * theta_d` rather than a pinhole's `r = f * tan(theta)`.
+    The two keys are sent for a fisheye model, or for any model with a
+    nonzero `d`, and never for a pinhole, so the scene camera's metadata is
+    unchanged. A frame is held back until its camera's `CameraInfo` has
+    arrived (a fisheye image sent with a pinhole's assumption would land
+    wrong everywhere but its middle), or when the `CameraInfo`'s aspect ratio
+    is not the frame's.
+  - **`metadata.transform`:** the pose, in `tf_base_frame`, of the frame the
+    image is stamped in (its `header.frame_id`, `<name>_optical_frame` for
+    these drivers; that name when the image has none) -- an optical frame
+    (REP 103), so its rotation is turned to the camera's body frame with the
+    same fixed `_OPTICAL_TO_BODY_QUAT` correction as above before the ROS->UE
+    flip. The cameras' mounts (`base_link -> fisheye_*`, solved by
+    `rammp-suite-software`'s fisheye calibration) come from the robot's
+    `transforms/cameras.yaml` through `static_tf`; the drivers publish
+    `<name> -> <name>_optical_frame`. TF is not waited for: a camera with no
+    pose yet goes out without `transform` (RammsUI does not project it) and
+    says so once in the log; once found, the last pose is kept.
+
 Each layer gets its own channel/`stream_id`, tagged with
 `source`/`role`/`group` metadata so UE can route each frame to the right
 material/viewport (base vs. overlay) -- same conventions as Gen1's
@@ -1035,7 +1100,8 @@ neither forwards a frame to UE twice -- with that flag `false`,
 `ui_bridge_node` stops subscribing to any camera topic (scene color/depth,
 engine overlay) at all, handling zero camera images itself
 (`use_python_camera_streaming` defaults `true`, so `ui_bridge_node` alone
-reproduces today's behaviour unchanged).
+reproduces today's behaviour unchanged). It also forwards the fisheye layer
+above, which `ui_bridge_node` does not.
 
 
 #### B. System status (robot proprioception)

@@ -22,8 +22,62 @@ namespace
 constexpr int kSndBufBytes = 2 * 1024 * 1024;
 }  // namespace
 
-StreamSender::StreamSender(std::string host, uint16_t port, std::size_t queue_size)
-: host_(std::move(host)), port_(port), queue_size_(queue_size)
+FairFrameQueue::FairFrameQueue(std::size_t per_channel)
+: per_channel_(per_channel == 0 ? 1 : per_channel)
+{
+}
+
+bool FairFrameQueue::push(StreamMessage msg)
+{
+  const uint16_t channel = msg.header.channel_id;
+  auto & frames = frames_[channel];
+  if (frames.empty()) {
+    turns_.push_back(channel);  // a channel joins the line when it gets a frame
+  }
+  // Dropping its own oldest keeps the channel's place in the line.
+  const bool dropped = frames.size() >= per_channel_;
+  if (dropped) {
+    frames.pop_front();
+  }
+  frames.push_back(std::move(msg));
+  return dropped;
+}
+
+std::optional<StreamMessage> FairFrameQueue::pop()
+{
+  if (turns_.empty()) {
+    return std::nullopt;
+  }
+  const uint16_t channel = turns_.front();
+  turns_.pop_front();
+  auto it = frames_.find(channel);
+  StreamMessage msg = std::move(it->second.front());
+  it->second.pop_front();
+  if (it->second.empty()) {
+    frames_.erase(it);
+  } else {
+    turns_.push_back(channel);
+  }
+  return msg;
+}
+
+std::size_t FairFrameQueue::size() const
+{
+  std::size_t n = 0;
+  for (const auto & entry : frames_) {
+    n += entry.second.size();
+  }
+  return n;
+}
+
+void FairFrameQueue::clear()
+{
+  frames_.clear();
+  turns_.clear();
+}
+
+StreamSender::StreamSender(std::string host, uint16_t port, std::size_t frames_per_channel)
+: host_(std::move(host)), port_(port), queue_(frames_per_channel)
 {
 }
 
@@ -137,12 +191,9 @@ uint32_t StreamSender::next_seq(uint16_t channel)
 void StreamSender::enqueue(StreamMessage msg)
 {
   std::lock_guard<std::mutex> lock(queue_mutex_);
-  if (queue_.size() >= queue_size_) {
-    // Drop the oldest queued frame -- newest frame always wins, same
-    // policy as sender.py's Queue.Full eviction.
-    queue_.pop_front();
-  }
-  queue_.push_back(std::move(msg));
+  // A full channel drops its own oldest frame -- newest frame always wins,
+  // as sender.py's Queue.Full eviction, but never another channel's.
+  queue_.push(std::move(msg));
   queue_cv_.notify_one();
 }
 
@@ -161,8 +212,7 @@ void StreamSender::send_worker()
       if (queue_.empty()) {
         continue;
       }
-      msg = std::move(queue_.front());
-      queue_.pop_front();
+      msg = std::move(*queue_.pop());
     }
 
     int fd;
@@ -201,10 +251,7 @@ void StreamSender::send_worker()
   }
 }
 
-namespace
-{
-
-void apply_meta(nlohmann::json & j, const StreamMeta & meta)
+void apply_stream_meta(nlohmann::json & j, const StreamMeta & meta)
 {
   if (meta.group) {
     j["group"] = *meta.group;
@@ -225,6 +272,10 @@ void apply_meta(nlohmann::json & j, const StreamMeta & meta)
       {"cx", meta.intrinsics->cx},
       {"cy", meta.intrinsics->cy},
     };
+    if (!meta.intrinsics->distortion_model.empty()) {
+      j["intrinsics"]["distortion_model"] = meta.intrinsics->distortion_model;
+      j["intrinsics"]["d"] = meta.intrinsics->d;
+    }
   }
   if (meta.transform) {
     j["transform"] = {
@@ -239,8 +290,6 @@ void apply_meta(nlohmann::json & j, const StreamMeta & meta)
   }
 }
 
-}  // namespace
-
 void StreamSender::send_image(
   uint16_t channel, const uint8_t * data, std::size_t data_len, uint32_t width,
   uint32_t height, const std::string & fmt, const StreamMeta & meta)
@@ -249,11 +298,33 @@ void StreamSender::send_image(
   j["w"] = width;
   j["h"] = height;
   j["fmt"] = fmt;
-  apply_meta(j, meta);
+  apply_stream_meta(j, meta);
 
   StreamMessage msg;
   msg.header.message_type = MessageType::kImageData;
   msg.header.channel_id = channel;
+  msg.header.sequence_num = next_seq(channel);
+  msg.header.timestamp = StreamHeader::now_timestamp();
+  msg.metadata = j.dump();
+  msg.payload.assign(data, data + data_len);
+
+  enqueue(std::move(msg));
+}
+
+void StreamSender::send_compressed_image(
+  uint16_t channel, const uint8_t * data, std::size_t data_len, uint32_t width,
+  uint32_t height, Compression codec, const StreamMeta & meta)
+{
+  nlohmann::json j;
+  j["w"] = width;
+  j["h"] = height;
+  j["fmt"] = codec == Compression::kPng ? "png" : "jpeg";
+  apply_stream_meta(j, meta);
+
+  StreamMessage msg;
+  msg.header.message_type = MessageType::kImageData;
+  msg.header.channel_id = channel;
+  msg.header.flags = compression_flags(codec);
   msg.header.sequence_num = next_seq(channel);
   msg.header.timestamp = StreamHeader::now_timestamp();
   msg.metadata = j.dump();
@@ -272,7 +343,7 @@ void StreamSender::send_depth_uint16(
   j["fmt"] = "16uc1";
   j["unit"] = "mm";
   j["role"] = "depth";
-  apply_meta(j, meta);  // meta.role, if set, overrides the default above.
+  apply_stream_meta(j, meta);  // meta.role, if set, overrides the default above.
 
   StreamMessage msg;
   msg.header.message_type = MessageType::kFrameDepth;

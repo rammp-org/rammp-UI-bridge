@@ -5,8 +5,10 @@
   <version>0.1.0</version>
   <description>
     C++ RMSS camera-streaming node for rammp_ui_bridge: forwards the scene
-    camera's raw color/depth frames and the engine-overlay camera's frames
-    (docs/NODE_INTERFACE.md §5.2.A) to UE's RMSS streaming server, as an
+    camera's raw color/depth frames, the engine-overlay camera's frames
+    (docs/NODE_INTERFACE.md §5.2.A) and the chair's fisheye cameras (decoded
+    from JPEG, with their equidistant lens and TF pose) to UE's RMSS
+    streaming server, as an
     independent replacement for ui_bridge_node's own Python-side forwarding
     (see that node's "use_python_camera_streaming" param, which also makes
     it stop touching camera topics at all in this configuration). This node
@@ -29,6 +31,8 @@
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
   <depend>nlohmann-json-dev</depend>
+  <!-- Decodes the fisheye cameras' JPEG (sensor_msgs/CompressedImage) frames. -->
+  <depend>libopencv-dev</depend>
   <depend>rammp_common_interfaces</depend>
   <depend>rammp_ui_bridge_interfaces</depend>
 
