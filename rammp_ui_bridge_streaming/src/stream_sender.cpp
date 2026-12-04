@@ -201,10 +201,7 @@ void StreamSender::send_worker()
   }
 }
 
-namespace
-{
-
-void apply_meta(nlohmann::json & j, const StreamMeta & meta)
+void apply_stream_meta(nlohmann::json & j, const StreamMeta & meta)
 {
   if (meta.group) {
     j["group"] = *meta.group;
@@ -225,6 +222,10 @@ void apply_meta(nlohmann::json & j, const StreamMeta & meta)
       {"cx", meta.intrinsics->cx},
       {"cy", meta.intrinsics->cy},
     };
+    if (!meta.intrinsics->distortion_model.empty()) {
+      j["intrinsics"]["distortion_model"] = meta.intrinsics->distortion_model;
+      j["intrinsics"]["d"] = meta.intrinsics->d;
+    }
   }
   if (meta.transform) {
     j["transform"] = {
@@ -239,8 +240,6 @@ void apply_meta(nlohmann::json & j, const StreamMeta & meta)
   }
 }
 
-}  // namespace
-
 void StreamSender::send_image(
   uint16_t channel, const uint8_t * data, std::size_t data_len, uint32_t width,
   uint32_t height, const std::string & fmt, const StreamMeta & meta)
@@ -249,7 +248,7 @@ void StreamSender::send_image(
   j["w"] = width;
   j["h"] = height;
   j["fmt"] = fmt;
-  apply_meta(j, meta);
+  apply_stream_meta(j, meta);
 
   StreamMessage msg;
   msg.header.message_type = MessageType::kImageData;
@@ -272,7 +271,7 @@ void StreamSender::send_depth_uint16(
   j["fmt"] = "16uc1";
   j["unit"] = "mm";
   j["role"] = "depth";
-  apply_meta(j, meta);  // meta.role, if set, overrides the default above.
+  apply_stream_meta(j, meta);  // meta.role, if set, overrides the default above.
 
   StreamMessage msg;
   msg.header.message_type = MessageType::kFrameDepth;

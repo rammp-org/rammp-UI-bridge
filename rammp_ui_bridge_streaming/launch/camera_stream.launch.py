@@ -67,6 +67,25 @@ def generate_launch_description():
                     "acquire_control/release_control, independent of ui_bridge_node"
                 ),
             ),
+            DeclareLaunchArgument(
+                "forward_fisheye_cameras",
+                default_value="true",
+                description=(
+                    "Forward the chair's fisheye cameras (fisheye_cameras, default the six "
+                    "GMSL fisheyes; set the list in a params file) with their equidistant "
+                    "lens and TF pose -- docs/NODE_INTERFACE.md §5.2.A, Fisheye layer"
+                ),
+            ),
+            DeclareLaunchArgument(
+                "fisheye_max_fps",
+                default_value="10.0",
+                description="Most frames a second sent per fisheye (<= 0: every frame; they publish 30)",
+            ),
+            DeclareLaunchArgument(
+                "fisheye_scale",
+                default_value="1.0",
+                description="Fisheye frames are resized by this before sending (1.0: 1280x800 as published)",
+            ),
             Node(
                 package="rammp_ui_bridge_streaming",
                 executable="camera_stream_node",
@@ -100,6 +119,11 @@ def generate_launch_description():
                         "engine_overlay_topic": LaunchConfiguration(
                             "engine_overlay_topic"
                         ),
+                        "forward_fisheye_cameras": LaunchConfiguration(
+                            "forward_fisheye_cameras"
+                        ),
+                        "fisheye_max_fps": LaunchConfiguration("fisheye_max_fps"),
+                        "fisheye_scale": LaunchConfiguration("fisheye_scale"),
                     }
                 ],
             ),

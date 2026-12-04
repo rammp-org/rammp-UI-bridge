@@ -3,7 +3,8 @@
 // send paths rammp_ui_bridge_node.py actually uses are ported:
 // send_image (MessageType::kImageData) and send_depth_uint16
 // (MessageType::kFrameDepth, unit="mm") -- see that file's
-// _forward_scene_camera_color/_depth/_forward_engine_overlay_color.
+// _forward_scene_camera_color/_depth/_forward_engine_overlay_color, and
+// camera_stream_node.cpp's fisheye cameras.
 #ifndef RAMMP_UI_BRIDGE_STREAMING__STREAM_SENDER_HPP_
 #define RAMMP_UI_BRIDGE_STREAMING__STREAM_SENDER_HPP_
 
@@ -17,6 +18,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "rammp_ui_bridge_streaming/rmss_protocol.hpp"
 
@@ -35,12 +38,22 @@ struct StreamMeta
   /// Camera intrinsics (§7) -- fx/fy/cx/cy, pulled from the matching
   /// sensor_msgs/CameraInfo.K (same four indices as the Python/Gen1
   /// prototype bridges: K[0], K[4], K[2], K[5]).
+  ///
+  /// distortion_model/d: the lens, for an image that is not a plain pinhole
+  /// one -- the CameraInfo's own distortion_model and D, sent as
+  /// "distortion_model"/"d" only when distortion_model is set. RammsUI reads
+  /// them (RammsStreamCameraBridge's ReadLensFromMeta) and projects an
+  /// "equidistant" camera (a fisheye: r = f * theta_d) through that model
+  /// instead of a pinhole's r = f * tan(theta). Left empty for the scene
+  /// camera, whose frames go out exactly as before.
   struct Intrinsics
   {
     double fx{0.0};
     double fy{0.0};
     double cx{0.0};
     double cy{0.0};
+    std::string distortion_model;
+    std::vector<double> d;
   };
 
   /// Camera extrinsics (§7) -- this camera's pose relative to some TF root
@@ -61,6 +74,12 @@ struct StreamMeta
   std::optional<Intrinsics> intrinsics;
   std::optional<Extrinsics> transform;
 };
+
+/// Writes meta's fields into a frame's JSON metadata (group, role, stream_id,
+/// name, intrinsics, transform/transform_space), the keys sender.py's
+/// send_image/send_depth_uint16 write -- exposed so the metadata the
+/// fisheyes go out with can be unit tested.
+void apply_stream_meta(nlohmann::json & j, const StreamMeta & meta);
 
 class StreamSender
 {

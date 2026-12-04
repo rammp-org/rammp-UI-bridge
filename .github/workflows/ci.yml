@@ -59,7 +59,7 @@ jobs:
       - name: Run rammp_ui_bridge_streaming's gtest inside the built image
         run: |
           docker run --rm rammp_ui_bridge:ci \
-            bash -lc "/module_ws/build/rammp_ui_bridge_streaming/test_rmss_protocol"
+            bash -lc "/module_ws/build/rammp_ui_bridge_streaming/test_rmss_protocol && /module_ws/build/rammp_ui_bridge_streaming/test_camera_frames"
 
       - uses: actions/setup-python@v5
         with:
