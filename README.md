@@ -163,12 +163,14 @@ speed/odometry/status telemetry (see "Not yet in scope" in
 The C++ `camera_stream_node` (`rammp_ui_bridge_streaming`, the forwarder the
 robot runs) also forwards the chair's six GMSL fisheyes
 (`fisheye_front_left` ... `fisheye_rear_right`) for RammsUI to project:
-each camera's `/<name>/image_raw/compressed` (JPEG) is decoded to BGRA8 on a
-thread of its own and sent as `camera/<name>/color` on channel 10, 11, ...,
+each camera's `/<name>/image_raw/compressed` JPEG is sent as it is (RammsUI's
+stream sink decodes it; `fisheye_send_compressed:=false` decodes it to BGRA8
+here instead, for a RammsUI without that) as `camera/<name>/color` on
+channel 10, 11, ...,
 with its `CameraInfo`'s intrinsics *and lens* (`distortion_model:
 "equidistant"` and `d`, which RammsUI projects through) and its pose from TF
 (the image's optical `frame_id` in `tf_base_frame`). At most
-`fisheye_max_fps` (10) frames a second each, scaled by `fisheye_scale` (1.0);
+`fisheye_max_fps` (10) frames a second each;
 `forward_fisheye_cameras:=false` turns it off. See
 `docs/NODE_INTERFACE.md` §5.2.A, "Fisheye layer".
 

@@ -134,6 +134,15 @@ public:
     uint16_t channel, const uint8_t * data, std::size_t data_len, uint32_t width,
     uint32_t height, const std::string & fmt, const StreamMeta & meta = {});
 
+  /// A JPEG or PNG image sent as it is, message_type = IMAGE_DATA with the
+  /// codec's compression flag and fmt "jpeg"/"png" -- what sender.py's
+  /// send_image(compression=...) sends. width/height are the image's own size.
+  /// RammsStreaming's sink decodes it (off UE's game thread) into the same BGRA8
+  /// texture a raw frame makes; an older sink drops it as an unknown format.
+  void send_compressed_image(
+    uint16_t channel, const uint8_t * data, std::size_t data_len, uint32_t width,
+    uint32_t height, Compression codec, const StreamMeta & meta = {});
+
   /// uint16 depth frame (native camera mm, no conversion), message_type =
   /// FRAME_DEPTH, fmt="16uc1", unit="mm" -- mirrors send_depth_uint16.
   void send_depth_uint16(

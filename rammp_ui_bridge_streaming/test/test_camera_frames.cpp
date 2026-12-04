@@ -339,3 +339,58 @@ TEST(CameraFrames, ThrottlesA30FpsCameraToEveryThirdFrame)
   EXPECT_TRUE(every.accept(t0));
   EXPECT_TRUE(every.accept(t0));
 }
+
+// ── compressed frames sent as they are ───────────────────────────────
+
+TEST(CameraFrames, ReadsAJpegsSizeWithoutDecodingIt)
+{
+  const cv::Mat bgr(800, 1280, CV_8UC3, cv::Scalar(10, 20, 30));
+  const auto jpeg = encode(bgr, ".jpg");
+  const auto info = rmss::read_compressed_image_info(jpeg.data(), jpeg.size());
+  ASSERT_TRUE(info);
+  EXPECT_EQ(info->codec, rmss::Compression::kJpeg);
+  EXPECT_EQ(info->width, 1280u);
+  EXPECT_EQ(info->height, 800u);
+
+  // Progressive (SOF2), as some encoders write.
+  std::vector<uint8_t> progressive;
+  ASSERT_TRUE(cv::imencode(".jpg", bgr, progressive, {cv::IMWRITE_JPEG_PROGRESSIVE, 1}));
+  const auto p = rmss::read_compressed_image_info(progressive.data(), progressive.size());
+  ASSERT_TRUE(p);
+  EXPECT_EQ(p->width, 1280u);
+  EXPECT_EQ(p->height, 800u);
+}
+
+TEST(CameraFrames, ReadsAPngsSize)
+{
+  const cv::Mat bgr(6, 9, CV_8UC3, cv::Scalar(1, 2, 3));
+  const auto png = encode(bgr, ".png");
+  const auto info = rmss::read_compressed_image_info(png.data(), png.size());
+  ASSERT_TRUE(info);
+  EXPECT_EQ(info->codec, rmss::Compression::kPng);
+  EXPECT_EQ(info->width, 9u);
+  EXPECT_EQ(info->height, 6u);
+}
+
+TEST(CameraFrames, NoSizeForWhatIsNotAJpegOrPng)
+{
+  const std::vector<uint8_t> junk{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+  EXPECT_FALSE(rmss::read_compressed_image_info(junk.data(), junk.size()));
+  EXPECT_FALSE(rmss::read_compressed_image_info(nullptr, 0));
+  const cv::Mat bgr(40, 64, CV_8UC3, cv::Scalar(1, 2, 3));
+  const auto jpeg = encode(bgr, ".jpg");
+  // Cut off before its frame header: SOI and part of APP0.
+  EXPECT_FALSE(rmss::read_compressed_image_info(jpeg.data(), 10));
+  // SOI then straight to scan data: no frame header at all.
+  const std::vector<uint8_t> no_frame{0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 0, 0, 0, 0, 0, 0};
+  EXPECT_FALSE(rmss::read_compressed_image_info(no_frame.data(), no_frame.size()));
+}
+
+TEST(CameraFrames, CompressionFlagsMatchTheProtocol)
+{
+  // protocol.py: FLAG_COMPRESSED 0x1, the codec in bits 1-2.
+  EXPECT_EQ(rmss::compression_flags(rmss::Compression::kNone), 0x0);
+  EXPECT_EQ(rmss::compression_flags(rmss::Compression::kLz4), 0x3);
+  EXPECT_EQ(rmss::compression_flags(rmss::Compression::kJpeg), 0x5);
+  EXPECT_EQ(rmss::compression_flags(rmss::Compression::kPng), 0x7);
+}

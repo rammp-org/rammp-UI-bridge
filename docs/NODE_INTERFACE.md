@@ -1003,12 +1003,21 @@ not two interchangeable sources:
     + the camera's index in the list; `stream_id` `camera/<name>/color`, `group`
     `camera/<name>`, `role` `color`, `name` e.g. "Fisheye front left" -- the
     ids `ramms-bag play` gives the same cameras.
-  - **Pixels:** RammsUI's stream sink takes raw pixels only, so each frame is
-    decoded (OpenCV) and sent as `bgra8` (no per-pixel conversion left for
-    UE), resized by `fisheye_scale` (default 1.0: as published, 1280x800).
-    Each camera decodes on a thread of its own, so the executor that serves
-    the scene camera and the overlay only ever stores a message pointer; a
-    frame that arrives before the previous one was taken replaces it.
+  - **Pixels:** with `fisheye_send_compressed` (default true) a
+    `CompressedImage` frame is sent as it is -- its JPEG (or PNG) bytes, about
+    110 KB a 1280x800 frame, as `IMAGE_DATA` with the RMSS compression flag
+    (`FLAG_COMPRESSED`, codec JPEG/PNG) and `fmt` `"jpeg"`/`"png"`, `w`/`h`
+    read from the image's own header (no decode) -- and RammsStreaming's sink
+    decodes it, off UE's game thread, into the same BGRA8 texture a raw frame
+    makes. That needs ramms-streaming's JPEG/PNG sink support
+    (rammp-org/ramms-streaming#13); an older sink drops such frames as an
+    unknown format. With it false, or for a raw `Image` topic, the frame is
+    decoded here (OpenCV) and sent as `bgra8` (about 4 MB a frame), resized by
+    `fisheye_scale` (default 1.0: as published, 1280x800), which applies only
+    to frames decoded here. Each camera has a thread of its own, so the
+    executor that serves the scene camera and the overlay only ever stores a
+    message pointer; a frame that arrives before the previous one was taken
+    replaces it.
     `fisheye_max_fps` (default 10; the cameras publish 30; <= 0 sends every
     frame) is applied before decoding. Every stream shares the one RMSS
     connection, so the sender's queue keeps the frames waiting per channel

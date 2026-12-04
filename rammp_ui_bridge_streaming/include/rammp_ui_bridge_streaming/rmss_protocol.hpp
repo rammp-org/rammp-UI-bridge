@@ -54,6 +54,23 @@ enum class MessageType : uint8_t
   kPing = 0xFF,
 };
 
+/// Payload compression, in a header's flags: bit 0 = compressed, bits 1-2 =
+/// the codec (protocol.py's Compression / FLAG_COMPRESSED / FLAG_COMP_TYPE).
+enum class Compression : uint8_t
+{
+  kNone = 0,
+  kLz4 = 1,
+  kJpeg = 2,
+  kPng = 3,
+};
+
+/// The header flags that mark a payload as compressed with `codec`.
+constexpr uint16_t compression_flags(Compression codec)
+{
+  return codec == Compression::kNone ? uint16_t{0} :
+         static_cast<uint16_t>(0x0001 | ((static_cast<uint16_t>(codec) << 1) & 0x0006));
+}
+
 /// 32-byte RMSS message header.
 struct StreamHeader
 {

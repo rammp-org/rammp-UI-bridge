@@ -115,6 +115,68 @@ DecodeResult convert_raw_to_bgra(
   return finish(bgra, scale);
 }
 
+std::optional<CompressedImageInfo> read_compressed_image_info(const uint8_t * data, std::size_t size)
+{
+  if (data == nullptr) {
+    return std::nullopt;
+  }
+  const auto be16 = [data](std::size_t at) {
+      return static_cast<uint32_t>((data[at] << 8) | data[at + 1]);
+    };
+  // PNG: the signature, then IHDR (length, "IHDR", width, height -- big-endian).
+  static const uint8_t kPng[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  if (size >= 24 && std::equal(kPng, kPng + 8, data) && std::equal(data + 12, data + 16, "IHDR")) {
+    const uint32_t width = (be16(16) << 16) | be16(18);
+    const uint32_t height = (be16(20) << 16) | be16(22);
+    if (width == 0 || height == 0) {
+      return std::nullopt;
+    }
+    return CompressedImageInfo{Compression::kPng, width, height};
+  }
+  // JPEG: SOI, then segments (0xFF, marker, big-endian length that counts
+  // itself) up to the first start-of-frame, which holds the size.
+  if (size < 4 || data[0] != 0xFF || data[1] != 0xD8) {
+    return std::nullopt;
+  }
+  std::size_t at = 2;
+  while (at + 4 <= size) {
+    if (data[at] != 0xFF) {
+      return std::nullopt;
+    }
+    const uint8_t marker = data[at + 1];
+    if (marker == 0xFF) {  // fill byte
+      ++at;
+      continue;
+    }
+    if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {  // no length
+      at += 2;
+      continue;
+    }
+    if (marker == 0xD9 || marker == 0xDA) {  // end, or scan data: no frame header before it
+      return std::nullopt;
+    }
+    const std::size_t length = be16(at + 2);
+    const bool start_of_frame = marker >= 0xC0 && marker <= 0xCF &&
+      marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+    if (start_of_frame) {
+      if (length < 7 || at + 9 > size) {
+        return std::nullopt;
+      }
+      const uint32_t height = be16(at + 5);
+      const uint32_t width = be16(at + 7);
+      if (width == 0 || height == 0) {
+        return std::nullopt;
+      }
+      return CompressedImageInfo{Compression::kJpeg, width, height};
+    }
+    if (length < 2) {
+      return std::nullopt;
+    }
+    at += 2 + length;
+  }
+  return std::nullopt;
+}
+
 bool is_fisheye_model(const std::string & distortion_model)
 {
   const std::string model = lower(distortion_model);

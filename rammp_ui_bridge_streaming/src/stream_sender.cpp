@@ -311,6 +311,28 @@ void StreamSender::send_image(
   enqueue(std::move(msg));
 }
 
+void StreamSender::send_compressed_image(
+  uint16_t channel, const uint8_t * data, std::size_t data_len, uint32_t width,
+  uint32_t height, Compression codec, const StreamMeta & meta)
+{
+  nlohmann::json j;
+  j["w"] = width;
+  j["h"] = height;
+  j["fmt"] = codec == Compression::kPng ? "png" : "jpeg";
+  apply_stream_meta(j, meta);
+
+  StreamMessage msg;
+  msg.header.message_type = MessageType::kImageData;
+  msg.header.channel_id = channel;
+  msg.header.flags = compression_flags(codec);
+  msg.header.sequence_num = next_seq(channel);
+  msg.header.timestamp = StreamHeader::now_timestamp();
+  msg.metadata = j.dump();
+  msg.payload.assign(data, data + data_len);
+
+  enqueue(std::move(msg));
+}
+
 void StreamSender::send_depth_uint16(
   uint16_t channel, const uint8_t * data, std::size_t data_len, uint32_t width,
   uint32_t height, const StreamMeta & meta)

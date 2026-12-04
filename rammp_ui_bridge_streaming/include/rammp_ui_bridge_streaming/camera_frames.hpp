@@ -52,6 +52,19 @@ DecodeResult convert_raw_to_bgra(
   const std::string & encoding, const uint8_t * data, std::size_t size, uint32_t width,
   uint32_t height, uint32_t step, double scale = 1.0);
 
+/// What a compressed frame is, read from its header bytes without decoding it.
+struct CompressedImageInfo
+{
+  Compression codec{Compression::kNone};  // kJpeg or kPng
+  uint32_t width{0};
+  uint32_t height{0};
+};
+
+/// A JPEG's size (its first SOF segment: baseline, progressive or any other)
+/// or a PNG's (its IHDR), or nullopt for anything else, or a header cut short
+/// -- enough to send a frame as it is with the right w/h and intrinsics.
+std::optional<CompressedImageInfo> read_compressed_image_info(const uint8_t * data, std::size_t size);
+
 /// Whether a CameraInfo distortion_model is a fisheye one: "equidistant" (ROS's
 /// name for Kannala-Brandt), "fisheye" or "kannala_brandt", in any case -- the
 /// names RammsUI projects through its equidistant model.

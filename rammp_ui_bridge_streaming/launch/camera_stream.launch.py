@@ -83,9 +83,20 @@ def generate_launch_description():
                 description="Most frames a second sent per fisheye (<= 0: every frame; they publish 30)",
             ),
             DeclareLaunchArgument(
+                "fisheye_send_compressed",
+                default_value="true",
+                description=(
+                    "Send the fisheyes' JPEG frames as they are, for RammsUI to decode "
+                    "(needs ramms-streaming's JPEG sink); false decodes them here to bgra8"
+                ),
+            ),
+            DeclareLaunchArgument(
                 "fisheye_scale",
                 default_value="1.0",
-                description="Fisheye frames are resized by this before sending (1.0: 1280x800 as published)",
+                description=(
+                    "Frames decoded here (fisheye_send_compressed:=false, or raw topics) are "
+                    "resized by this before sending (1.0: 1280x800 as published)"
+                ),
             ),
             Node(
                 package="rammp_ui_bridge_streaming",
@@ -126,6 +137,9 @@ def generate_launch_description():
                         # Typed: "fisheye_max_fps:=0" or "fisheye_scale:=1" would
                         # otherwise reach the node as integers, which its double
                         # parameters refuse at startup.
+                        "fisheye_send_compressed": ParameterValue(
+                            LaunchConfiguration("fisheye_send_compressed"), value_type=bool
+                        ),
                         "fisheye_max_fps": ParameterValue(
                             LaunchConfiguration("fisheye_max_fps"), value_type=float
                         ),

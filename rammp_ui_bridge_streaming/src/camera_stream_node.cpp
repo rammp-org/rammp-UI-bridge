@@ -23,10 +23,11 @@
 // six GMSL fisheyes), each on its own channel from fisheye_channel_base
 // (camera/<name>/color), with its lens -- the CameraInfo's equidistant model
 // and D, which RammsUI projects through -- and its pose from TF. They publish
-// JPEG (sensor_msgs/CompressedImage), which RammsUI's stream sink cannot take,
-// so each camera has a thread of its own that decodes its newest frame to
-// BGRA8 while the executor goes on serving the scene camera; see
-// FisheyeCamera below.
+// JPEG (sensor_msgs/CompressedImage), sent as it is (fisheye_send_compressed,
+// the default): about 110 KB a frame instead of 4 MB of BGRA, which
+// RammsStreaming's sink decodes off UE's game thread. With it false -- for a
+// RammsUI whose sink cannot decode JPEG -- each camera's thread decodes its
+// newest frame to BGRA8 here instead; see FisheyeCamera below.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -48,6 +49,7 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <std_msgs/msg/header.hpp>
 #include <tf2/exceptions.h>
 #include <tf2/time.h>
 #include <tf2_ros/buffer.h>
@@ -230,10 +232,13 @@ public:
       "engine_overlay_topic", "/engine_overlay/image_raw");
     // Fisheye cameras -- see FisheyeCamera. Each name's topics are these
     // patterns with {name} replaced; an image topic ending in "compressed" is
-    // a sensor_msgs/CompressedImage (JPEG/PNG, decoded here), any other a raw
+    // a sensor_msgs/CompressedImage (JPEG/PNG), any other a raw
     // sensor_msgs/Image. Their frames are sent at most fisheye_max_fps a
-    // second each (<= 0: every frame; the cameras run at 30), scaled by
-    // fisheye_scale (1.0: as published, 1280x800), as BGRA8. A frame is only
+    // second each (<= 0: every frame; the cameras run at 30). A compressed
+    // frame is sent as it is when fisheye_send_compressed is true (RammsUI's
+    // sink decodes it; needs ramms-streaming's JPEG support), else decoded
+    // here and sent as BGRA8 scaled by fisheye_scale (1.0: as published,
+    // 1280x800), as raw frames always are. A frame is only
     // sent once its CameraInfo has arrived: a fisheye's image without its
     // lens would be projected as a pinhole one, everywhere wrong but the
     // middle.
@@ -243,6 +248,7 @@ public:
     this->declare_parameter<std::string>("fisheye_camera_info_topic", "/{name}/camera_info");
     this->declare_parameter<double>("fisheye_max_fps", 10.0);
     this->declare_parameter<double>("fisheye_scale", 1.0);
+    this->declare_parameter<bool>("fisheye_send_compressed", true);
     this->declare_parameter<int>("fisheye_channel_base", kDefaultFisheyeChannelBase);
 
     const auto ue_host = this->get_parameter("ue_host").as_string();
@@ -694,6 +700,7 @@ private:
         fisheye_scale_);
       fisheye_scale_ = 1.0;
     }
+    fisheye_send_compressed_ = this->get_parameter("fisheye_send_compressed").as_bool();
     const double max_fps = this->get_parameter("fisheye_max_fps").as_double();
     const auto image_pattern = this->get_parameter("fisheye_image_topic").as_string();
     const auto info_pattern = this->get_parameter("fisheye_camera_info_topic").as_string();
@@ -767,8 +774,15 @@ private:
     }
     if (!fisheyes_.empty()) {
       RCLCPP_INFO(
-        this->get_logger(), "fisheye cameras: %zu, at most %.1f fps each (0 = every frame), "
-        "scale %.3f, sent as bgra8", fisheyes_.size(), max_fps, fisheye_scale_);
+        this->get_logger(), "fisheye cameras: %zu, at most %.1f fps each (0 = every frame); %s",
+        fisheyes_.size(), max_fps, fisheye_send_compressed_ ?
+        "compressed frames sent as they are (RammsUI decodes them), raw ones as bgra8" :
+        "decoded here, sent as bgra8");
+      if (fisheye_send_compressed_ && fisheye_scale_ != 1.0) {
+        RCLCPP_WARN(
+          this->get_logger(), "fisheye_scale %.3f applies only to frames decoded here: compressed "
+          "frames go out at their own size (fisheye_send_compressed is true)", fisheye_scale_);
+      }
     }
   }
 
@@ -842,6 +856,10 @@ private:
         "its lens RammsUI would project the fisheye as a pinhole)");
       return;
     }
+    if (compressed && fisheye_send_compressed_) {
+      forward_fisheye_compressed(cam, *compressed, *info, replaced);
+      return;
+    }
     const DecodeResult decoded = compressed ?
       decode_compressed_to_bgra(
       compressed->format, compressed->data.data(), compressed->data.size(), fisheye_scale_) :
@@ -868,11 +886,53 @@ private:
     }
 
     const auto & header = compressed ? compressed->header : raw->header;
+    const StreamMeta meta = fisheye_meta(cam, header, *intrinsics);
+    sender_->send_image(
+      cam.channel, image.data.data(), image.data.size(), image.width, image.height, "bgra8", meta);
+    fisheye_sent(cam, "bgra8", image.width, image.height, *intrinsics, replaced);
+  }
+
+  /// A compressed frame sent as it is: its size read from its own header bytes
+  /// (no decode), the intrinsics checked against and scaled to that size.
+  void forward_fisheye_compressed(
+    FisheyeCamera & cam, const sensor_msgs::msg::CompressedImage & frame,
+    const sensor_msgs::msg::CameraInfo & info, uint64_t replaced)
+  {
+    const auto image = read_compressed_image_info(frame.data.data(), frame.data.size());
+    if (!image) {
+      fisheye_problem(cam, "a '" + frame.format + "' frame that is not a JPEG or PNG image; not sent");
+      return;
+    }
+    std::array<double, 9> k{};
+    std::copy(info.k.begin(), info.k.end(), k.begin());
+    const auto intrinsics = scaled_intrinsics(
+      k, info.d, info.distortion_model, info.width, info.height, image->width, image->height);
+    if (!intrinsics) {
+      fisheye_problem(
+        cam, "its CameraInfo (" + std::to_string(info.width) + "x" + std::to_string(info.height) +
+        ", fx " + std::to_string(info.k[0]) + ") does not describe its " +
+        std::to_string(image->width) + "x" + std::to_string(image->height) + " frames; not sent");
+      return;
+    }
+    const StreamMeta meta = fisheye_meta(cam, frame.header, *intrinsics);
+    sender_->send_compressed_image(
+      cam.channel, frame.data.data(), frame.data.size(), image->width, image->height, image->codec,
+      meta);
+    fisheye_sent(
+      cam, image->codec == Compression::kPng ? "png" : "jpeg", image->width, image->height,
+      *intrinsics, replaced);
+  }
+
+  /// The frame's metadata: ids, the lens, and the pose of the frame it is
+  /// stamped in -- an optical one (REP 103), turned to the body frame. TF is
+  /// not waited for: the mounts are static, and a frame with none goes out
+  /// without a pose rather than holding up the camera.
+  StreamMeta fisheye_meta(
+    FisheyeCamera & cam, const std_msgs::msg::Header & header,
+    const StreamMeta::Intrinsics & intrinsics)
+  {
     const std::string frame = header.frame_id.empty() ? cam.name + "_optical_frame" : header.frame_id;
     try {
-      // The image's own frame: an optical one (REP 103), turned to the body
-      // frame. No wait -- the mounts are static, and a frame that has none
-      // goes out without a pose rather than holding up the camera.
       const auto transform = tf_buffer_->lookupTransform(
         tf_base_frame_, frame, tf2::TimePointZero, tf2::durationFromSec(0.0));
       cam.last_extrinsics = tf_to_ue_extrinsics(transform, true);
@@ -883,7 +943,6 @@ private:
           "); sent without one, so RammsUI does not project it");
       }
     }
-
     StreamMeta meta;
     meta.group = cam.group;
     meta.role = "color";
@@ -891,9 +950,13 @@ private:
     meta.name = cam.display_name;
     meta.intrinsics = intrinsics;
     meta.transform = cam.last_extrinsics;
-    sender_->send_image(
-      cam.channel, image.data.data(), image.data.size(), image.width, image.height, "bgra8", meta);
+    return meta;
+  }
 
+  void fisheye_sent(
+    FisheyeCamera & cam, const char * fmt, uint32_t width, uint32_t height,
+    const StreamMeta::Intrinsics & intrinsics, uint64_t replaced)
+  {
     ++cam.sent;
     if (cam.last_extrinsics) {
       cam.last_problem.clear();
@@ -901,12 +964,12 @@ private:
     if (cam.sent == 1 || cam.sent % 300 == 0) {
       RCLCPP_INFO(
         this->get_logger(),
-        "fisheye %s frame #%lu: channel=%u stream_id='%s' %ux%u bgra8 lens=%s "
+        "fisheye %s frame #%lu: channel=%u stream_id='%s' %ux%u %s lens=%s "
         "fx=%.2f fy=%.2f cx=%.2f cy=%.2f pose=%s (replaced before sending: %lu)",
         cam.name.c_str(), static_cast<unsigned long>(cam.sent), cam.channel,
-        cam.stream_id.c_str(), image.width, image.height,
-        intrinsics->distortion_model.empty() ? "pinhole" : intrinsics->distortion_model.c_str(),
-        intrinsics->fx, intrinsics->fy, intrinsics->cx, intrinsics->cy,
+        cam.stream_id.c_str(), width, height, fmt,
+        intrinsics.distortion_model.empty() ? "pinhole" : intrinsics.distortion_model.c_str(),
+        intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy,
         cam.last_extrinsics ? "present" : "MISSING", static_cast<unsigned long>(replaced));
       if (cam.last_extrinsics) {
         const auto & t = *cam.last_extrinsics;
@@ -992,6 +1055,7 @@ private:
   std::vector<std::unique_ptr<FisheyeCamera>> fisheyes_;
   std::atomic<bool> fisheye_shutdown_{false};
   double fisheye_scale_{1.0};
+  bool fisheye_send_compressed_{true};
 
   rclcpp::Service<rammp_common_interfaces::srv::AcquireControl>::SharedPtr acquire_control_srv_;
   rclcpp::Service<rammp_common_interfaces::srv::ReleaseControl>::SharedPtr release_control_srv_;
