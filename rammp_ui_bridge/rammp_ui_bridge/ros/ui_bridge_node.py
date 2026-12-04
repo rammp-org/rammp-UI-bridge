@@ -1398,7 +1398,7 @@ class UiBridgeNode(Node):
             else:
                 return False
         feedback = RequestUserInput.Feedback()
-        feedback.feedback_json = json.dumps(object_tapped_feedback(command))
+        feedback.feedback_json = json.dumps(object_tapped_feedback({**command, "instance_id": instance_id}))
         goal_handle.publish_feedback(feedback)
         return True
 
