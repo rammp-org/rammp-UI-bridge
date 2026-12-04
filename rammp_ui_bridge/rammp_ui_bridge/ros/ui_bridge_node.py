@@ -212,7 +212,7 @@ def object_tapped_feedback(command: dict[str, Any]) -> dict[str, Any]:
     if isinstance(stream_id, str) and stream_id:
         feedback["stream_id"] = stream_id
     point, size = command.get("tap_point"), command.get("image_size")
-    if _is_number_pair(point) and _is_number_pair(size) and size[0] > 0 and size[1] > 0:
+    if _is_number_pair(point) and _is_number_pair(size) and size[0] >= 1 and size[1] >= 1:
         feedback["tap_point"] = [float(point[0]), float(point[1])]
         feedback["image_size"] = [int(size[0]), int(size[1])]
     return feedback
@@ -1398,7 +1398,8 @@ class UiBridgeNode(Node):
             else:
                 return False
         feedback = RequestUserInput.Feedback()
-        feedback.feedback_json = json.dumps(object_tapped_feedback({**command, "instance_id": instance_id}))
+        feedback.feedback_json = json.dumps(object_tapped_feedback({**command, "instance_id": instance_id}))
+
         goal_handle.publish_feedback(feedback)
         return True
 
