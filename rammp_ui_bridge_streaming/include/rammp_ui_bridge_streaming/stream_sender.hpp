@@ -81,12 +81,43 @@ struct StreamMeta
 /// fisheyes go out with can be unit tested.
 void apply_stream_meta(nlohmann::json & j, const StreamMeta & meta);
 
+/// The frames waiting to be sent, kept per channel so that no stream can push
+/// another's out. Each channel holds at most `per_channel` frames (when full,
+/// its own oldest is dropped -- the newest frame always wins), and channels
+/// take turns: pop() takes the oldest frame of the channel that has waited
+/// longest, and a channel with frames left goes to the back of the line.
+///
+/// sender.py keeps one queue for every channel and drops the oldest frame of
+/// any; with the six fisheyes on the same connection, a burst of them could
+/// evict the scene camera's only queued frame, every time. Not thread-safe:
+/// StreamSender guards it with its queue mutex.
+class FairFrameQueue
+{
+public:
+  explicit FairFrameQueue(std::size_t per_channel = 1);
+
+  /// Queues msg on its header's channel. Returns true when a frame of that
+  /// same channel was dropped to make room.
+  bool push(StreamMessage msg);
+  std::optional<StreamMessage> pop();
+  [[nodiscard]] bool empty() const {return turns_.empty();}
+  [[nodiscard]] std::size_t size() const;
+  void clear();
+
+private:
+  std::size_t per_channel_;
+  std::map<uint16_t, std::deque<StreamMessage>> frames_;
+  std::deque<uint16_t> turns_;  // the channels with frames, each once, in turn order
+};
+
 class StreamSender
 {
 public:
-  /// queue_size: max queued frames before the oldest is dropped (newest
-  /// frame always wins) -- same semantics/default (4) as sender.py.
-  explicit StreamSender(std::string host, uint16_t port, std::size_t queue_size = 4);
+  /// frames_per_channel: how many frames of one channel may wait to be sent
+  /// before that channel's oldest is dropped (newest frame always wins); the
+  /// channels take turns -- see FairFrameQueue. Unlike sender.py's single
+  /// four-frame queue, one stream's frames never evict another's.
+  explicit StreamSender(std::string host, uint16_t port, std::size_t frames_per_channel = 1);
   ~StreamSender();
 
   StreamSender(const StreamSender &) = delete;
@@ -116,7 +147,6 @@ private:
 
   std::string host_;
   uint16_t port_;
-  std::size_t queue_size_;
 
   mutable std::mutex sock_mutex_;
   int sock_fd_{-1};
@@ -126,7 +156,7 @@ private:
 
   std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
-  std::deque<StreamMessage> queue_;
+  FairFrameQueue queue_;
   std::atomic<bool> shutdown_{true};
   std::thread worker_;
 };

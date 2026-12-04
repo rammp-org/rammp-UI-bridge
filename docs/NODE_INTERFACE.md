@@ -1009,7 +1009,11 @@ not two interchangeable sources:
     the scene camera and the overlay only ever stores a message pointer; a
     frame that arrives before the previous one was taken replaces it.
     `fisheye_max_fps` (default 10; the cameras publish 30; <= 0 sends every
-    frame) is applied before decoding.
+    frame) is applied before decoding. Every stream shares the one RMSS
+    connection, so the sender's queue keeps the frames waiting per channel
+    (`FairFrameQueue`: the newest frame of a channel replaces its older one,
+    and channels take turns) -- a burst of fisheye frames cannot evict the
+    scene camera's, as `ramms_tools`' single four-frame queue would.
   - **`metadata.intrinsics`:** the `CameraInfo`'s K, scaled to the frame
     actually sent (`fx * s`, `(cx + 0.5) * s - 0.5`), plus `distortion_model`
     and `d` as the `CameraInfo` has them (`equidistant` and four

@@ -2,6 +2,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -122,8 +123,15 @@ def generate_launch_description():
                         "forward_fisheye_cameras": LaunchConfiguration(
                             "forward_fisheye_cameras"
                         ),
-                        "fisheye_max_fps": LaunchConfiguration("fisheye_max_fps"),
-                        "fisheye_scale": LaunchConfiguration("fisheye_scale"),
+                        # Typed: "fisheye_max_fps:=0" or "fisheye_scale:=1" would
+                        # otherwise reach the node as integers, which its double
+                        # parameters refuse at startup.
+                        "fisheye_max_fps": ParameterValue(
+                            LaunchConfiguration("fisheye_max_fps"), value_type=float
+                        ),
+                        "fisheye_scale": ParameterValue(
+                            LaunchConfiguration("fisheye_scale"), value_type=float
+                        ),
                     }
                 ],
             ),

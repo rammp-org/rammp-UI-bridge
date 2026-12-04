@@ -22,8 +22,62 @@ namespace
 constexpr int kSndBufBytes = 2 * 1024 * 1024;
 }  // namespace
 
-StreamSender::StreamSender(std::string host, uint16_t port, std::size_t queue_size)
-: host_(std::move(host)), port_(port), queue_size_(queue_size)
+FairFrameQueue::FairFrameQueue(std::size_t per_channel)
+: per_channel_(per_channel == 0 ? 1 : per_channel)
+{
+}
+
+bool FairFrameQueue::push(StreamMessage msg)
+{
+  const uint16_t channel = msg.header.channel_id;
+  auto & frames = frames_[channel];
+  if (frames.empty()) {
+    turns_.push_back(channel);  // a channel joins the line when it gets a frame
+  }
+  // Dropping its own oldest keeps the channel's place in the line.
+  const bool dropped = frames.size() >= per_channel_;
+  if (dropped) {
+    frames.pop_front();
+  }
+  frames.push_back(std::move(msg));
+  return dropped;
+}
+
+std::optional<StreamMessage> FairFrameQueue::pop()
+{
+  if (turns_.empty()) {
+    return std::nullopt;
+  }
+  const uint16_t channel = turns_.front();
+  turns_.pop_front();
+  auto it = frames_.find(channel);
+  StreamMessage msg = std::move(it->second.front());
+  it->second.pop_front();
+  if (it->second.empty()) {
+    frames_.erase(it);
+  } else {
+    turns_.push_back(channel);
+  }
+  return msg;
+}
+
+std::size_t FairFrameQueue::size() const
+{
+  std::size_t n = 0;
+  for (const auto & entry : frames_) {
+    n += entry.second.size();
+  }
+  return n;
+}
+
+void FairFrameQueue::clear()
+{
+  frames_.clear();
+  turns_.clear();
+}
+
+StreamSender::StreamSender(std::string host, uint16_t port, std::size_t frames_per_channel)
+: host_(std::move(host)), port_(port), queue_(frames_per_channel)
 {
 }
 
@@ -137,12 +191,9 @@ uint32_t StreamSender::next_seq(uint16_t channel)
 void StreamSender::enqueue(StreamMessage msg)
 {
   std::lock_guard<std::mutex> lock(queue_mutex_);
-  if (queue_.size() >= queue_size_) {
-    // Drop the oldest queued frame -- newest frame always wins, same
-    // policy as sender.py's Queue.Full eviction.
-    queue_.pop_front();
-  }
-  queue_.push_back(std::move(msg));
+  // A full channel drops its own oldest frame -- newest frame always wins,
+  // as sender.py's Queue.Full eviction, but never another channel's.
+  queue_.push(std::move(msg));
   queue_cv_.notify_one();
 }
 
@@ -161,8 +212,7 @@ void StreamSender::send_worker()
       if (queue_.empty()) {
         continue;
       }
-      msg = std::move(queue_.front());
-      queue_.pop_front();
+      msg = std::move(*queue_.pop());
     }
 
     int fd;
