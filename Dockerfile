@@ -26,9 +26,9 @@
 # (SetEngineOverlayVisible/UpdateUserInputPanel were added in interfaces
 # v2.1.0). 2.2.0-jp6 is the first rammp-base release built against
 # rammp-interfaces-ros2 v2.1.0+, the earliest base tag that actually has
-# everything this bridge needs. 2.3.0-jp6 carries v2.2.0 (matches
+# everything this bridge needs. 2.4.0-jp6 carries v2.3.0 (matches
 # rammp-orchestrator's own pin).
-FROM ghcr.io/rammp-org/rammp-base:2.3.0-jp6
+FROM ghcr.io/rammp-org/rammp-base:2.4.0-jp6
 
 # Unbuffer Python's stdout: without this, print()-based logs (e.g. "GUI
 # connected."/"GUI disconnected." in unreal_remote_websocket) are fully
