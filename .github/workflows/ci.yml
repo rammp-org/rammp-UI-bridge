@@ -68,7 +68,7 @@ jobs:
       - name: Stays up and exits cleanly -- real and mock fragments
         run: |
           pip install pyyaml
-          python3 scripts/smoke.py rammp_ui_bridge:ci rammp-alternative.yaml rammp-alternative.mock.yaml
+          python3 scripts/smoke.py rammp_ui_bridge:ci rammp-alternative.yaml rammp-alternative.mock.yaml rammp-alternative.map-stream.yaml
 
       - id: repo
         if: github.event_name != 'pull_request'
