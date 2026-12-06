@@ -122,7 +122,7 @@ RUN . /opt/ros/humble/setup.sh \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m pip install --no-cache-dir --upgrade 'setuptools>=68,<80' wheel \
     && python3 -m pip install --no-cache-dir --no-build-isolation \
-         'git+https://github.com/rammp-org/ramms-tools.git@a20e9d363e1eeefa1f0e1e02de3df00c2471735c' \
+         'git+https://github.com/rammp-org/ramms-tools.git@5e69dbb2b4a5518de30cd96b1ee626387c9b52d2' \
     && python3 -m pip install --no-cache-dir --upgrade 'websockets>=12,<17' \
     && colcon build \
     && rm -rf /module_ws/log
