@@ -178,6 +178,10 @@ class MapStreamNode(Node):
                 if self._closing:
                     return False
                 self._sender.connect(send_timeout=self._send_timeout if self._send_timeout > 0 else None)
+                if self._closing:
+                    # close() came while this connected, saw no connection, and left: undo it here.
+                    self._sender.disconnect()
+                    return False
                 self._conn_gen += 1
                 self._resync = True
         except OSError as exc:
