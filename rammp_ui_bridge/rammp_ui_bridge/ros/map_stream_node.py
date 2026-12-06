@@ -116,6 +116,8 @@ class MapStreamNode(Node):
                                  callback_group=MutuallyExclusiveCallbackGroup())
         self._conn_lock = threading.Lock()  # connecting and dropping the connection
         self._closing = False
+        # Bumped on every connect: a send's failure drops the connection it was sent on, never a newer one.
+        self._conn_gen = 0
         ue_side = MutuallyExclusiveCallbackGroup()
         self.create_timer(1.0 / max(send_rate, 0.1), self._send_map, callback_group=ue_side)
         self.create_timer(30.0, self._log_stats, callback_group=MutuallyExclusiveCallbackGroup())
@@ -176,6 +178,8 @@ class MapStreamNode(Node):
                 if self._closing:
                     return False
                 self._sender.connect(send_timeout=self._send_timeout if self._send_timeout > 0 else None)
+                self._conn_gen += 1
+                self._resync = True
         except OSError as exc:
             self._connect_failures += 1
             if self._connect_failures == 1 or self._connect_failures % 10 == 0:
@@ -184,7 +188,6 @@ class MapStreamNode(Node):
                     f"to {self._host}:{self._port}: {exc!r}")
             return False
         self._connect_failures = 0
-        self._resync = True
         self._last_pose = None
         return True
 
@@ -199,11 +202,11 @@ class MapStreamNode(Node):
         self._sent_messages += parts
         return parts
 
-    def _drop_connection(self, exc: Exception) -> None:
+    def _drop_connection(self, exc: Exception, gen: int) -> None:
         with self._conn_lock:
+            if gen != self._conn_gen or not self._sender.is_connected():
+                return  # the other sender saw it first, and perhaps a new connection is up already
             self._resync = True
-            if not self._sender.is_connected():
-                return  # the other sender saw it first
             self.get_logger().warning(f"UE streaming connection lost ({exc!r}); the whole map goes again on reconnect")
             try:
                 self._sender.disconnect()
@@ -213,6 +216,7 @@ class MapStreamNode(Node):
     def _send_map(self) -> None:
         if self._mirror.block_size <= 0.0 or not self._connected():
             return
+        gen = self._conn_gen
         # Take what to send under the lock, then encode and send without it. Blocks are replaced in the
         # mirror, never changed in place, so what was taken stays as it was.
         with self._mirror_lock:
@@ -229,15 +233,18 @@ class MapStreamNode(Node):
             parts = self._send(blocks, clear=cleared, block_size=block_size, frame=frame)
             self._sent_blocks += len(blocks)
             if whole:
-                self._resync = False
+                with self._conn_lock:
+                    if gen == self._conn_gen:
+                        self._resync = False
                 self.get_logger().info(
                     f"sent the whole map: {len(blocks)} blocks in {parts} message(s), {time.monotonic() - t0:.2f} s")
         except (OSError, RuntimeError) as exc:
             # What was taken is lost to the UE side, but not to the map: the reconnect sends it all again.
-            self._drop_connection(exc)
+            self._drop_connection(exc, gen)
 
     def _send_pose(self) -> None:
         frame = self._map_frame
+        gen = self._conn_gen
         if not frame or not self._sender.is_connected() or self._resync:
             return
         try:
@@ -254,7 +261,7 @@ class MapStreamNode(Node):
             self._sender.send_pose(self._channel, pose[:3], pose[3:], frame=frame, child_frame=self._base_frame,
                                    layer=self._layer)
         except (OSError, RuntimeError) as exc:
-            self._drop_connection(exc)
+            self._drop_connection(exc, gen)
             return
         self._last_pose = pose
         self._last_pose_sent = now
