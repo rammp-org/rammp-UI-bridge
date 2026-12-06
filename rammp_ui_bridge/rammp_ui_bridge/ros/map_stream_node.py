@@ -204,14 +204,18 @@ class MapStreamNode(Node):
 
     def _drop_connection(self, exc: Exception, gen: int) -> None:
         with self._conn_lock:
-            if gen != self._conn_gen or not self._sender.is_connected():
-                return  # the other sender saw it first, and perhaps a new connection is up already
-            self._resync = True
-            self.get_logger().warning(f"UE streaming connection lost ({exc!r}); the whole map goes again on reconnect")
-            try:
-                self._sender.disconnect()
-            except Exception:  # noqa: BLE001 -- already broken
-                pass
+            self._drop_locked(exc, gen)
+
+    def _drop_locked(self, exc: Exception, gen: int) -> None:
+        """Drop connection ``gen`` (under ``_conn_lock``) if it is still the current one."""
+        if gen != self._conn_gen or not self._sender.is_connected():
+            return  # the other sender saw it first, and perhaps a new connection is up already
+        self._resync = True
+        self.get_logger().warning(f"UE streaming connection lost ({exc!r}); the whole map goes again on reconnect")
+        try:
+            self._sender.disconnect()
+        except Exception:  # noqa: BLE001 -- already broken
+            pass
 
     def _send_map(self) -> None:
         if self._mirror.block_size <= 0.0 or not self._connected():
@@ -244,7 +248,6 @@ class MapStreamNode(Node):
 
     def _send_pose(self) -> None:
         frame = self._map_frame
-        gen = self._conn_gen
         if not frame or not self._sender.is_connected() or self._resync:
             return
         try:
@@ -257,22 +260,32 @@ class MapStreamNode(Node):
         # Unchanged: once a second, so a UI that restarted between two sends still gets one.
         if pose == self._last_pose and now - self._last_pose_sent < 1.0:
             return
-        try:
-            self._sender.send_pose(self._channel, pose[:3], pose[3:], frame=frame, child_frame=self._base_frame,
-                                   layer=self._layer)
-        except (OSError, RuntimeError) as exc:
-            self._drop_connection(exc, gen)
-            return
+        # Under the connection lock, so the pose goes on the connection it checked and a failure drops that one:
+        # the map side reconnects only under the lock. A pose is small; close() does not take the lock, so it
+        # can still end a pose send blocked on a stalled UE.
+        with self._conn_lock:
+            if self._closing or not self._sender.is_connected() or self._resync:
+                return
+            gen = self._conn_gen
+            try:
+                self._sender.send_pose(self._channel, pose[:3], pose[3:], frame=frame, child_frame=self._base_frame,
+                                       layer=self._layer)
+            except (OSError, RuntimeError) as exc:
+                self._drop_locked(exc, gen)
+                return
         self._last_pose = pose
         self._last_pose_sent = now
 
     def close(self) -> None:
         """Stop talking to UE: no more connects, and the connection closed, which also ends a send blocked on a
-        stalled UE (the socket is shut down under it). Call before waiting for the executor's callbacks."""
-        with self._conn_lock:
-            self._closing = True
-            if self._sender.is_connected():
+        stalled UE (the socket is shut down under it). Call before waiting for the executor's callbacks. Not
+        under ``_conn_lock``: a pose send blocked on a stalled UE holds it."""
+        self._closing = True
+        if self._sender.is_connected():
+            try:
                 self._sender.disconnect()
+            except Exception:  # noqa: BLE001 -- closing anyway
+                pass
 
     def destroy_node(self) -> None:
         self.close()
