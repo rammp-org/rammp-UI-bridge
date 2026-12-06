@@ -1,0 +1,42 @@
+# map_stream_node: nvblox's mesh, and the robot's pose in it, to the UI over
+# RMSS (MESH_BLOCKS on channel 200; RammpUI's ARammsMapMesh draws it). Same
+# image as ui_bridge; a separate alternative so a profile without nvblox
+# runs neither. It needs nvblox (its own container) publishing
+# /nvblox_node/mesh, and TF from the mesh's frame (odom) to base_link.
+id: ui_map_stream
+tier: experimental
+kind: docker
+container:
+  image: ghcr.io/rammp-org/rammp-ui-bridge:dev
+  network_mode: host
+  ipc: host
+  # The node's installed executable, as for ui_bridge (sheppy appends
+  # --ros-args --params-file, which ros2 launch rejects).
+  command: ["/module_ws/install/rammp_ui_bridge/lib/rammp_ui_bridge/map_stream_node"]
+# map_stream.launch.py's defaults.
+params:
+  mesh_topic: "/nvblox_node/mesh"
+  ue_host: "127.0.0.1"
+  ue_stream_port: 30030
+  ue_stream_reconnect_period: 3.0
+  # A message (at most max_message_kb) that takes longer than this to send
+  # drops the connection (the whole map goes again on reconnect). 0: no limit.
+  ue_send_timeout: 5.0
+  map_channel: 200
+  map_layer: "mesh"
+  # The frame the mesh is expected in; a mesh in another is reported. The
+  # map and the pose always go in the mesh's own header.frame_id.
+  map_frame: ""
+  base_frame: "base_link"
+  # 0: the block size / 8 (nvblox's blocks are 8 voxels a side).
+  voxel_size: 0.0
+  # nvblox re-meshes what it sees 5 times a second; sending twice a second
+  # encodes each changed block at most twice instead of five times.
+  send_rate_hz: 2.0
+  pose_rate_hz: 15.0
+  max_message_kb: 256
+publishes: []
+subscribes:
+  - /nvblox_node/mesh
+  - /tf
+  - /tf_static

@@ -101,6 +101,36 @@ for how to let the user pick which action to run (the Orchestrator's job)
 versus how your engine asks the bridge directly, mid-action, for a target/
 parameter choice (`RequestUserInput`, bypassing the Orchestrator).
 
+## The map: `map_stream_node`
+
+A second executable in the same package sends the robot's 3D map to the UI.
+nvblox runs in its own container and publishes the mesh it builds
+(`/nvblox_node/mesh`, `nvblox_msgs/msg/Mesh`) as changes. `map_stream_node`
+keeps the whole map and sends it to UE's RMSS streaming server as
+`MESH_BLOCKS` messages on channel 200. RammpUI's `ARammsMapMesh` draws them.
+The node sends:
+
+- the whole map, with `clear`, whenever it connects or reconnects to UE;
+- after that, twice a second (`send_rate_hz`), each block that changed
+  since the last send, once, however often it changed;
+- the robot's pose in the map (TF from the mesh's frame to `base_frame`) on
+  the same channel, so the UI, whose world is the robot's, can place the map
+  around it.
+
+Map data is never dropped. The node has its own synchronous connection, and a
+failed send means a full resend on reconnect. The format is documented in
+RammsStreaming's README ("Mesh blocks"), and `ramms_tools.streaming.meshblocks`
+is the encoder this node uses. `ramms-map send` (ramms-tools) sends a saved
+mesh the same way without ROS, for working on the UI.
+
+```bash
+ros2 launch rammp_ui_bridge map_stream.launch.py            # defaults: /nvblox_node/mesh to 127.0.0.1:30030
+```
+
+`rammp-alternative.map-stream.yaml` is its sheppy fragment. The image builds
+`nvblox_msgs` from isaac_ros_nvblox (release 3.2), since rammp-base does not
+carry it.
+
 ## Status
 
 The `rammp_ui_bridge` ament_python package in this repo is the current,
@@ -206,7 +236,8 @@ copy of that package). CI (`.github/workflows/ci.yml`) validates,
 builds, tests, smoke-tests, and publishes it to
 `ghcr.io/rammp-org/rammp-ui-bridge` on every push to `main`.
 
-This repo ships one real/mock fragment pair, transcribed into
+This repo ships one real/mock fragment pair for `ui_bridge_node`, plus
+`rammp-alternative.map-stream.yaml` for `map_stream_node` (above), transcribed into
 `rammp-deployments`'s sheppy manifest the same way every
 `rammp-kitchen-capability-engines` capability's own fragment is:
 

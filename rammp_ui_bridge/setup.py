@@ -10,7 +10,7 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/launch', ['launch/ui_bridge.launch.py']),
+        ('share/' + package_name + '/launch', ['launch/ui_bridge.launch.py', 'launch/map_stream.launch.py']),
     ],
     install_requires=[
         'setuptools',
@@ -21,7 +21,9 @@ setup(
         # system python3-numpy 1.21.5) and setuptools is capped <80, so
         # installing this no longer upgrades NumPy and breaks the system
         # python3-scipy ROS code elsewhere depends on.
-        'ramms-tools @ git+https://github.com/rammp-org/ramms-tools.git@v0.2.1',
+        # map_stream_node needs MESH_BLOCKS and send_timeout (ramms-tools#29): pinned to the
+        # commit that merged it on main until a release is tagged; then back to a release tag.
+        'ramms-tools @ git+https://github.com/rammp-org/ramms-tools.git@5e69dbb2b4a5518de30cd96b1ee626387c9b52d2',
     ],
     zip_safe=True,
     maintainer='Liyun Guo',
@@ -35,6 +37,7 @@ setup(
     entry_points={
         'console_scripts': [
             'ui_bridge_node = rammp_ui_bridge.ros.ui_bridge_node:main',
+            'map_stream_node = rammp_ui_bridge.ros.map_stream_node:main',
             'mock_ue = rammp_ui_bridge.mocks.mock_ue:main',
             'test_request_user_input_node = rammp_ui_bridge.mocks.test_request_user_input_node:main',
         ],
