@@ -21,9 +21,9 @@ setup(
         # system python3-numpy 1.21.5) and setuptools is capped <80, so
         # installing this no longer upgrades NumPy and breaks the system
         # python3-scipy ROS code elsewhere depends on.
-        # map_stream_node needs MESH_BLOCKS and send_timeout (ramms-tools#29): pinned to the
-        # commit that merged it on main until a release is tagged; then back to a release tag.
-        'ramms-tools @ git+https://github.com/rammp-org/ramms-tools.git@5e69dbb2b4a5518de30cd96b1ee626387c9b52d2',
+        # v0.5.0 is the first release with MESH_BLOCKS and send_timeout (ramms-tools#29),
+        # which map_stream_node needs.
+        'ramms-tools @ git+https://github.com/rammp-org/ramms-tools.git@v0.5.0',
     ],
     zip_safe=True,
     maintainer='Liyun Guo',
