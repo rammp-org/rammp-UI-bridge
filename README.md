@@ -23,13 +23,14 @@ Besides the usual ROS2 (Humble) + `rammp_orchestrator_interfaces`/
 [`ramms-tools`](https://github.com/rammp-org/ramms-tools) (MIT licensed)
 for its RMSS camera-streaming client, which is not on PyPI/rosdep -- install
 it manually into the same Python environment colcon builds against. Pin the
-same release tag `setup.py` declares (currently `v0.2.1` --
-[ramms-tools#13](https://github.com/rammp-org/ramms-tools/issues/13)'s
-NumPy/setuptools fixes, the first release that doesn't upgrade the host's
-NumPy and break the system `python3-scipy` ROS code elsewhere depends on):
+same release tag `setup.py` declares (currently `v0.5.0`, the first with
+the `MESH_BLOCKS` that `map_stream_node` needs; every tag from `v0.2.1` on
+has [ramms-tools#13](https://github.com/rammp-org/ramms-tools/issues/13)'s
+NumPy/setuptools fixes, so installing it doesn't upgrade the host's NumPy
+and break the system `python3-scipy` ROS code elsewhere depends on):
 
 ```bash
-pip install git+https://github.com/rammp-org/ramms-tools.git@v0.2.1
+pip install git+https://github.com/rammp-org/ramms-tools.git@v0.5.0
 ```
 
 ## Testing without real UE
