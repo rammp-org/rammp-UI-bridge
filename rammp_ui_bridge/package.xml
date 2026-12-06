@@ -26,6 +26,9 @@
   <exec_depend>rammp_common_interfaces</exec_depend>
   <exec_depend>rammp_ui_bridge_interfaces</exec_depend>
   <exec_depend>python3-websockets</exec_depend>
+  <!-- map_stream_node: nvblox's mesh. Not in rammp-base; the Dockerfile builds it from isaac_ros_nvblox. -->
+  <exec_depend>nvblox_msgs</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <!--

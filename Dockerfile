@@ -101,16 +101,28 @@ COPY . /module_ws/src/rammp_ui_bridge/
 # /usr/local/lib and shadow rosdep's apt copy at /usr/lib on `sys.path`, so
 # this is enough to fix it without touching the rosdep dependency itself
 # (still a valid key, just a stale version).
+#
+# nvblox_msgs (map_stream_node subscribes to nvblox's nvblox_msgs/msg/Mesh) is
+# not in rammp-base, and the whole of isaac_ros_nvblox is far more than this
+# needs: only its nvblox_msgs package is checked out, at the release the
+# nvblox container runs (Isaac ROS 3.2), and built here with the rest. Its
+# package.xml names isaac_ros_common as a build_depend its CMakeLists never
+# uses, which rosdep cannot resolve: skipped.
 RUN . /opt/ros/humble/setup.sh \
     && . /ros2_ws/install/setup.sh \
     && apt-get update \
     && apt-get install -y --no-install-recommends git \
+    && git clone --quiet --depth 1 --branch v3.2-9 --filter=blob:none --sparse \
+         https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_nvblox.git /tmp/isaac_ros_nvblox \
+    && git -C /tmp/isaac_ros_nvblox sparse-checkout set nvblox_msgs \
+    && mv /tmp/isaac_ros_nvblox/nvblox_msgs src/nvblox_msgs \
+    && rm -rf /tmp/isaac_ros_nvblox \
     && rosdep update --rosdistro humble \
-    && rosdep install --from-paths src --ignore-src -y \
+    && rosdep install --from-paths src --ignore-src -y --skip-keys isaac_ros_common \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m pip install --no-cache-dir --upgrade 'setuptools>=68,<80' wheel \
     && python3 -m pip install --no-cache-dir --no-build-isolation \
-         'git+https://github.com/rammp-org/ramms-tools.git@v0.2.1' \
+         'git+https://github.com/rammp-org/ramms-tools.git@70fa6860c377ff51d8486b3609132b9f4b54982a' \
     && python3 -m pip install --no-cache-dir --upgrade 'websockets>=12,<17' \
     && colcon build \
     && rm -rf /module_ws/log
