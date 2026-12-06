@@ -163,3 +163,12 @@ def test_a_real_nvblox_message_reads_back():
     assert got.frame_id == "odom" and got.clear and got.blocks[0].index == (2, -1, 0)
     np.testing.assert_allclose(got.blocks[0].positions[1], [1.1, -0.3, 0.1], atol=1e-6)
     assert got.blocks[0].colors[0].tolist() == [255, 0, 0] and got.blocks[0].triangles.tolist() == [[0, 1, 2]]
+
+
+def test_blocks_read_from_bytes_do_not_keep_the_message():
+    # A block the map keeps must own its arrays: a view would keep the whole serialized message alive.
+    data = _cdr(_mesh([((0, 0, 0), _block())]))
+    raw = np.frombuffer(data, np.uint8)
+    (block,) = parse_mesh_cdr(data).blocks
+    assert len(block.positions) and not np.shares_memory(block.positions, raw)
+    assert block.normals is not None and not np.shares_memory(block.normals, raw)

@@ -32,9 +32,11 @@ def mesh_block_from_arrays(index, vertices: np.ndarray, normals: Optional[np.nda
     n = len(vertices)
     if n == 0:
         return MeshBlock.removal(key)
-    positions = np.ascontiguousarray(vertices, np.float32).reshape(n, 3)
+    # Copies the block owns: a view into a raw message would keep the whole message alive for as long as the
+    # map keeps this block.
+    positions = np.array(vertices, np.float32, copy=True).reshape(n, 3)
     if normals is not None and len(normals) == n:
-        normals = np.ascontiguousarray(normals, np.float32).reshape(n, 3)
+        normals = np.array(normals, np.float32, copy=True).reshape(n, 3)
     else:
         normals = None
     if colors is not None and len(colors) == n:

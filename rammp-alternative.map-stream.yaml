@@ -19,9 +19,13 @@ params:
   ue_host: "127.0.0.1"
   ue_stream_port: 30030
   ue_stream_reconnect_period: 3.0
+  # A send that makes no progress this long drops the connection (the whole
+  # map goes again on reconnect). 0: no limit.
+  ue_send_timeout: 5.0
   map_channel: 200
   map_layer: "mesh"
-  # Empty: the mesh's own header.frame_id.
+  # The frame the mesh is expected in; a mesh in another is reported. The
+  # map and the pose always go in the mesh's own header.frame_id.
   map_frame: ""
   base_frame: "base_link"
   # 0: the block size / 8 (nvblox's blocks are 8 voxels a side).
