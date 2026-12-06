@@ -14,7 +14,7 @@ _ARGS = [
     ("ue_stream_reconnect_period", "3.0", float, "seconds between connect attempts while UE is unreachable"),
     ("map_channel", "200", int, "RMSS channel the map goes on (the UI's ARammsMapMesh listens on 200)"),
     ("map_layer", "mesh", str, "map layer name, for a UI showing more than one"),
-    ("ue_send_timeout", "5.0", float, "seconds a send may make no progress before the connection is dropped; 0: no limit"),
+    ("ue_send_timeout", "5.0", float, "seconds one message may take to send (all of it) before the connection is dropped; 0: no limit"),
     ("map_frame", "", str, "the frame the mesh is expected in (a mesh in another is reported); the map goes in the mesh's own frame"),
     ("base_frame", "base_link", str, "the robot's frame, whose pose in the map is sent"),
     ("voxel_size", "0.0", float, "nvblox's voxel size (m), for display; 0: the block size / 8"),

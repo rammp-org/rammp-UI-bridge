@@ -23,7 +23,7 @@ setup(
         # python3-scipy ROS code elsewhere depends on.
         # map_stream_node needs MESH_BLOCKS and send_timeout (ramms-tools#29): pinned to that
         # PR's head until it is released; then back to a release tag.
-        'ramms-tools @ git+https://github.com/rammp-org/ramms-tools.git@70fa6860c377ff51d8486b3609132b9f4b54982a',
+        'ramms-tools @ git+https://github.com/rammp-org/ramms-tools.git@a20e9d363e1eeefa1f0e1e02de3df00c2471735c',
     ],
     zip_safe=True,
     maintainer='Liyun Guo',

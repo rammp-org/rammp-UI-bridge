@@ -10,8 +10,9 @@ the map channel (200), twice a second by default:
 Map data is never dropped. The sender is synchronous and the node's own: a send that fails disconnects it,
 and the next connect sends the whole map again. A message is at most ``max_message_kb``. Connecting and
 sending run on a thread of their own (a callback group of their own on a multi-threaded executor), so a slow
-or unreachable UE never holds up reading the mesh: nvblox sends changes only, and one missed is lost. A send
-that makes no progress for ``ue_send_timeout`` seconds drops the connection.
+or unreachable UE never holds up reading the mesh: nvblox sends changes only, and one missed is lost. A
+message that takes longer than ``ue_send_timeout`` seconds to send (all of it: a message is at most
+``max_message_kb``, 256 KiB by default, so 5 s is a link below about 50 KiB/s) drops the connection.
 
 It also sends the robot's pose in the map's frame (TF mesh frame -> ``base_frame``) as a pose message on
 the same channel, so the UI, whose world is the robot's, can place the map around it.
@@ -107,14 +108,18 @@ class MapStreamNode(Node):
         # never turned into rclpy's Python objects, which for a large mesh takes seconds.
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE,
                          history=HistoryPolicy.KEEP_LAST, depth=20)
-        # Reading the mesh in a group of its own, and everything that talks to UE in another (one at a time:
-        # they share the sender), so a send that blocks never holds up the mesh.
+        # Reading the mesh, sending the map and sending the pose each in a group of their own, so a send that
+        # blocks never holds up the mesh, and the pose keeps its rate while a large map goes out. The two
+        # senders share the sender, which writes each message whole (its send lock): a pose may go between
+        # two parts of the map, never inside one.
         self.create_subscription(Mesh, self._mesh_topic, self._on_mesh, qos, raw=True,
                                  callback_group=MutuallyExclusiveCallbackGroup())
+        self._conn_lock = threading.Lock()  # connecting and dropping the connection
+        self._closing = False
         ue_side = MutuallyExclusiveCallbackGroup()
         self.create_timer(1.0 / max(send_rate, 0.1), self._send_map, callback_group=ue_side)
-        self.create_timer(1.0 / max(pose_rate, 0.1), self._send_pose, callback_group=ue_side)
-        self.create_timer(30.0, self._log_stats, callback_group=ue_side)
+        self.create_timer(30.0, self._log_stats, callback_group=MutuallyExclusiveCallbackGroup())
+        self.create_timer(1.0 / max(pose_rate, 0.1), self._send_pose, callback_group=MutuallyExclusiveCallbackGroup())
         self.get_logger().info(
             f"map from {self._mesh_topic} to UE at {self._host}:{self._port}, channel {self._channel}, "
             f"layer '{self._layer}'")
@@ -158,6 +163,8 @@ class MapStreamNode(Node):
     # -- UE side -----------------------------------------------------------------------------------
 
     def _connected(self) -> bool:
+        if self._closing:
+            return False
         if self._sender.is_connected():
             return True
         now = time.monotonic()
@@ -165,7 +172,10 @@ class MapStreamNode(Node):
             return False
         self._next_connect = now + self._reconnect_period
         try:
-            self._sender.connect(send_timeout=self._send_timeout if self._send_timeout > 0 else None)
+            with self._conn_lock:
+                if self._closing:
+                    return False
+                self._sender.connect(send_timeout=self._send_timeout if self._send_timeout > 0 else None)
         except OSError as exc:
             self._connect_failures += 1
             if self._connect_failures == 1 or self._connect_failures % 10 == 0:
@@ -190,12 +200,15 @@ class MapStreamNode(Node):
         return parts
 
     def _drop_connection(self, exc: Exception) -> None:
-        self.get_logger().warning(f"UE streaming connection lost ({exc!r}); the whole map goes again on reconnect")
-        try:
-            self._sender.disconnect()
-        except Exception:  # noqa: BLE001 -- already broken
-            pass
-        self._resync = True
+        with self._conn_lock:
+            self._resync = True
+            if not self._sender.is_connected():
+                return  # the other sender saw it first
+            self.get_logger().warning(f"UE streaming connection lost ({exc!r}); the whole map goes again on reconnect")
+            try:
+                self._sender.disconnect()
+            except Exception:  # noqa: BLE001 -- already broken
+                pass
 
     def _send_map(self) -> None:
         if self._mirror.block_size <= 0.0 or not self._connected():
@@ -246,22 +259,32 @@ class MapStreamNode(Node):
         self._last_pose = pose
         self._last_pose_sent = now
 
+    def close(self) -> None:
+        """Stop talking to UE: no more connects, and the connection closed, which also ends a send blocked on a
+        stalled UE (the socket is shut down under it). Call before waiting for the executor's callbacks."""
+        with self._conn_lock:
+            self._closing = True
+            if self._sender.is_connected():
+                self._sender.disconnect()
+
     def destroy_node(self) -> None:
-        if self._sender.is_connected():
-            self._sender.disconnect()
+        self.close()
         super().destroy_node()
 
 
 def main(args: list[str] | None = None) -> None:
     rclpy.init(args=args)
     node = MapStreamNode()
-    executor = MultiThreadedExecutor(num_threads=2)
+    executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     try:
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        # The connection first: a callback blocked sending to a stalled UE ends with it, so the executor's
+        # shutdown, which waits for its callbacks, does not wait forever.
+        node.close()
         executor.shutdown()
         node.destroy_node()
         if rclpy.ok():

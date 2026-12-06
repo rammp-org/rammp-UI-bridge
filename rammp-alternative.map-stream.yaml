@@ -19,8 +19,8 @@ params:
   ue_host: "127.0.0.1"
   ue_stream_port: 30030
   ue_stream_reconnect_period: 3.0
-  # A send that makes no progress this long drops the connection (the whole
-  # map goes again on reconnect). 0: no limit.
+  # A message (at most max_message_kb) that takes longer than this to send
+  # drops the connection (the whole map goes again on reconnect). 0: no limit.
   ue_send_timeout: 5.0
   map_channel: 200
   map_layer: "mesh"
