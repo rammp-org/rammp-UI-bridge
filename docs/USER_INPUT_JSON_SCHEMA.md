@@ -227,9 +227,9 @@ sent as zeros -- if there's no `pose`.
 
 ## 5. `feedback_json` -- `RequestUserInput` feedback
 
-Sent once per object tap while the goal is still active, never after
-`result_json` is sent. An object tap does NOT complete the goal by itself
-(§2, point 3).
+Sent once per tap on an object or on a camera image while the goal is
+still active, never after `result_json` is sent. A tap does NOT complete
+the goal by itself (§2, point 3).
 
 ```jsonc
 {
@@ -241,9 +241,10 @@ Sent once per object tap while the goal is still active, never after
 }
 ```
 
-`event_type` is the only event type implemented today; the key exists so
-future event types (e.g. a drag/gesture) can be added without a new
-feedback field.
+`event_type` is `"object_tapped"`, `"image_tapped"`, or
+`"non_object_tapped"` (both below); the key exists so future event types
+(e.g. a drag/gesture) can be added without a new feedback field. Ignore
+the ones you don't handle.
 
 - `stream_id`: present when UE knows where the object was tapped. Its form
   depends on where the tap was, so don't compare it with your objects'
@@ -267,6 +268,45 @@ feedback field.
     rescale it to another image of the same camera.
 - All three are optional additions. Read them with `.get()` and fall back
   to `instance_id` alone.
+
+A tap on a camera image away from every object you offered (or with no
+`objects` at all) is reported as `image_tapped`, so the user can point at
+a place that has no box:
+
+```jsonc
+{
+  "event_type": "image_tapped",
+  "stream_id": "engine/overlay",  // optional: the camera whose image was tapped
+  "tap_point": [232.6, 300.1],    // always: [x, y], as above
+  "image_size": [640, 360]        // always: [width, height], as above
+}
+```
+
+- UE sends these from the camera overlay only (your own overlay feed,
+  `"engine/overlay"`, or the scene camera shown there,
+  `"camera/scene/color"`), so open it (`SetEngineOverlayVisible`) to get
+  them.
+- It does not change the selection: the highlighted object stays as it
+  was until you send a new `selected_instance_id`.
+- A tap on a box you offered is still `object_tapped`.
+
+A tap off everything else -- the 3D view away from every object, or a
+non-button area of the panel -- has no pixel at all and is reported as
+`non_object_tapped` (rammp-org/rammp-UI-bridge#28):
+
+```jsonc
+{
+  "event_type": "non_object_tapped",
+  "stream_id": "scene"  // optional: present only if UE sent one
+}
+```
+
+- Same "does not change the selection" rule as `image_tapped` -- this is
+  purely feedback. Whether a tap with nothing under it should deselect is
+  a decision for whoever holds the goal (e.g. the Orchestrator's own
+  browse session, rammp-org/rammp-orchestrator#24), not this bridge.
+- This is UE's own "tap off to deselect" gesture; the lack of a
+  `tap_point` (as opposed to `image_tapped`'s pixel) is what identifies it.
 
 ---
 

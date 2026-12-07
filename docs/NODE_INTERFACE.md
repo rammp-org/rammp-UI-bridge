@@ -259,8 +259,12 @@ string feedback_json
 # when UE sent them: "stream_id": str (an image tap: the camera's stream id,
 # e.g. "camera/scene/color"; a 3D-view tap: the object's source, e.g.
 # "scene"), "tap_point": [x, y] (where on that camera's image, in pixels of
-# its frame) and "image_size": [width, height] (that frame). See
-# USER_INPUT_JSON_SCHEMA.md §5.
+# its frame) and "image_size": [width, height] (that frame). A tap on a
+# camera image away from every offered object is
+# {"event_type": "image_tapped", "tap_point", "image_size"} plus "stream_id".
+# A tap off everything else, with no pixel at all, is
+# {"event_type": "non_object_tapped"} plus "stream_id" if UE sent one.
+# See USER_INPUT_JSON_SCHEMA.md §5.
 ```
 
 ```
@@ -853,6 +857,8 @@ as one command object.
 {"event_type": "object_tapped", "instance_id": "cup_1", "stream_id": "camera/scene/color", "seq": 8}
 {"event_type": "object_tapped", "instance_id": "cup_1", "stream_id": "camera/scene/color",
  "tap_point": [412.5, 233.25], "image_size": [1280, 720], "seq": 9}
+{"event_type": "object_tapped", "instance_id": "", "stream_id": "engine/overlay",
+ "tap_point": [232.6, 300.1], "image_size": [640, 360], "seq": 10}
 ```
 
 - `seq` is present on every event and increases monotonically.
@@ -870,6 +876,9 @@ as one command object.
   - `image_size` is `[width, height]` of that frame.
   - Both are forwarded to the active goal's `feedback_json`
     (USER_INPUT_JSON_SCHEMA.md §5), together or not at all.
+- An empty `instance_id` with a `tap_point` is a tap on the camera
+  overlay's image away from its markers. An empty `instance_id` without
+  one is a tap off everything (UE's "tap off to deselect").
 - `object_tapped` is the name UE actually sends. Earlier revisions of this
   document called it `select_object`; the bridge still accepts that spelling
   from the legacy property path, and treats the two as identical.
@@ -891,9 +900,14 @@ currently active (§3.1.1) -- there is no other dispatch path.** On a
 something that goal is offering (one of its `objects`' `instance_id`s, or
 one of its `panel_json`'s `button_id`s). A matching `object_tapped` is
 consumed as feedback (the goal stays open, §3.1.1 point 3); a matching
-`button_press` completes the goal. If no goal is open, or the tapped ID
-doesn't match what it's offering, the bridge logs a warning and drops the
-command -- nobody is currently offering that tap, since exactly one
+`button_press` completes the goal. An `object_tapped` with an empty
+`instance_id` and a `tap_point` (a tap on a camera image away from every
+object) goes to the open goal as `image_tapped` feedback; one with an
+empty `instance_id` and no `tap_point` (a tap off everything else) goes to
+it as `non_object_tapped` feedback (rammp-org/rammp-UI-bridge#28) --
+either way, whatever that goal offers. If no goal is open, or the tapped
+ID doesn't match what it's offering, the bridge logs a warning and drops
+the command -- nobody is currently offering that tap, since exactly one
 caller (the Orchestrator or one executing engine) ever holds `ui_control`
 at a time (§3.1.1).
 
