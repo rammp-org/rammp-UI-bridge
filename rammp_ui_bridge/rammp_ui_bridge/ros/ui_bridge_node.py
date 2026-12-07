@@ -216,6 +216,27 @@ def object_tapped_feedback(command: dict[str, Any]) -> dict[str, Any]:
         feedback["tap_point"] = [float(point[0]), float(point[1])]
         feedback["image_size"] = [int(size[0]), int(size[1])]
     return feedback
+
+
+def image_tapped_feedback(command: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``feedback_json`` object for a tap on a camera image away from
+    every object (USER_INPUT_JSON_SCHEMA.md §5), or None when ``command``
+    isn't one: ``event_type`` ``"image_tapped"`` with ``tap_point`` and
+    ``image_size`` as in ``object_tapped_feedback``, plus ``stream_id``
+    when UE sent it.
+
+    UE reports such a tap as an ``object_tapped`` with an empty
+    ``instance_id`` and the pixel. A tap off everything in the 3D view (a
+    deselect) is the same event without the pixel, so the pixel is what
+    makes it an image tap.
+    """
+    feedback = object_tapped_feedback(command)
+    if feedback.pop("instance_id") or "tap_point" not in feedback:
+        return None
+    feedback["event_type"] = "image_tapped"
+    return feedback
+
+
 def match_offered_object_id(instance_id: str, offered_ids: frozenset[str]) -> str | None:
     """Returns the offered ``instance_id`` that a UE tap refers to, or None.
     Matches case-insensitively because UE can report a different case than
@@ -1368,7 +1389,10 @@ class UiBridgeNode(Node):
         instead (``feedback_json``'s ``event_type: "object_tapped"``), and
         ``_active_input_goal``'s own ``selected_instance_id`` is updated so
         a freshly-pushed panel/objects (e.g. from
-        ``_on_update_user_input_panel``) reflects it. Only a matched
+        ``_on_update_user_input_panel``) reflects it. A tap on a camera
+        image away from every offered object is feedback too
+        (``event_type: "image_tapped"``, with the pixel) and leaves the
+        selection as it is. Only a matched
         ``button_press`` ends the goal."""
         with self._active_input_lock:
             goal_state = self._active_input_goal
@@ -1378,9 +1402,13 @@ class UiBridgeNode(Node):
                 instance_id = match_offered_object_id(
                     command.get("instance_id", ""), goal_state["object_ids"]
                 )
-                if instance_id is None:
-                    return False
-                goal_state["selected_instance_id"] = instance_id
+                if instance_id is not None:
+                    goal_state["selected_instance_id"] = instance_id
+                    payload = object_tapped_feedback({**command, "instance_id": instance_id})
+                else:
+                    payload = image_tapped_feedback(command)
+                    if payload is None:
+                        return False
                 goal_handle = goal_state["goal_handle"]
             elif cmd == "button_press":
                 button_id = command.get("button_id", "")
@@ -1398,7 +1426,7 @@ class UiBridgeNode(Node):
             else:
                 return False
         feedback = RequestUserInput.Feedback()
-        feedback.feedback_json = json.dumps(object_tapped_feedback({**command, "instance_id": instance_id}))
+        feedback.feedback_json = json.dumps(payload)
 
         goal_handle.publish_feedback(feedback)
         return True

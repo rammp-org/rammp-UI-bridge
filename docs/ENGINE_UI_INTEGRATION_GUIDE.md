@@ -226,8 +226,11 @@ Every tap while the goal is active arrives as feedback
 plus `stream_id`, and for a tap on a camera image `tap_point` `[x, y]` and
 `image_size` `[w, h]`, in that camera's frame pixels: USER_INPUT_JSON_SCHEMA.md §5)
 -- it does **not** complete the goal by itself; the user may tap several
-cups before deciding. On each tap, update your own tracked "currently
-selected" state and tell the bridge to reflect it (highlight + message
+cups before deciding. A tap on the camera overlay's image away from every
+object you offered arrives as `{"event_type": "image_tapped", "tap_point":
+[x, y], "image_size": [w, h]}` plus `stream_id`: use it when the user
+points at a place rather than an object. On each object tap, update your
+own tracked "currently selected" state and tell the bridge to reflect it (highlight + message
 change), via `UpdateUserInputPanel.srv`:
 
 ```python
@@ -352,7 +355,9 @@ All in `rammp-interfaces-ros2`:
   (`engine_id`, `token`, `request_json` -- JSON `panel_json`/`objects[]`/
   `selected_instance_id`, all optional), feedback (`feedback_json` --
   JSON `{"event_type": "object_tapped", "instance_id": str}`, plus optional
-  `stream_id`, `tap_point` `[x, y]` and `image_size` `[w, h]`), result
+  `stream_id`, `tap_point` `[x, y]` and `image_size` `[w, h]`; or
+  `{"event_type": "image_tapped", "tap_point", "image_size"}` for a tap on
+  a camera image away from every object), result
   (`result_json` -- JSON `{"status": "button", "button_id": str}` or
   `{"status": "cancelled"}`).
 - `rammp_ui_bridge_interfaces/srv/UpdateUserInputPanel` -- request
