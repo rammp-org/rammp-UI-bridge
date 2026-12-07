@@ -237,6 +237,27 @@ def image_tapped_feedback(command: dict[str, Any]) -> dict[str, Any] | None:
     return feedback
 
 
+def non_object_tapped_feedback(command: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``feedback_json`` object for a tap off everything with no pixel
+    at all (USER_INPUT_JSON_SCHEMA.md §5), or None when ``command`` isn't
+    one: ``event_type`` ``"non_object_tapped"``, plus ``stream_id`` when UE
+    sent it (a 3D-view tap has none; a non-button area of a panel may).
+
+    UE reports this the same way as ``image_tapped`` -- an ``object_tapped``
+    with an empty ``instance_id`` -- but without ``tap_point``/``image_size``,
+    since there is no pixel for a 3D-view or non-button-panel tap. This is
+    the "UE's tap-off-to-deselect" case ``image_tapped_feedback`` itself
+    excludes (see its own docstring); classified separately rather than
+    silently dropped so a consumer (e.g. the Orchestrator, rammp-org/
+    rammp-orchestrator#24) can treat it as a deselect.
+    """
+    feedback = object_tapped_feedback(command)
+    if feedback.pop("instance_id") or "tap_point" in feedback:
+        return None
+    feedback["event_type"] = "non_object_tapped"
+    return feedback
+
+
 def match_offered_object_id(instance_id: str, offered_ids: frozenset[str]) -> str | None:
     """Returns the offered ``instance_id`` that a UE tap refers to, or None.
     Matches case-insensitively because UE can report a different case than
@@ -1391,8 +1412,12 @@ class UiBridgeNode(Node):
         a freshly-pushed panel/objects (e.g. from
         ``_on_update_user_input_panel``) reflects it. A tap on a camera
         image away from every offered object is feedback too
-        (``event_type: "image_tapped"``, with the pixel) and leaves the
-        selection as it is. Only a matched
+        (``event_type: "image_tapped"``, with the pixel), and a tap off
+        everything else with no pixel at all is feedback as
+        ``"non_object_tapped"`` (rammp-org/rammp-UI-bridge#28) -- both
+        leave the selection as it is (the Orchestrator, not this bridge,
+        decides whether either should deselect -- rammp-org/
+        rammp-orchestrator#24). Only a matched
         ``button_press`` ends the goal."""
         with self._active_input_lock:
             goal_state = self._active_input_goal
@@ -1406,7 +1431,7 @@ class UiBridgeNode(Node):
                     goal_state["selected_instance_id"] = instance_id
                     payload = object_tapped_feedback({**command, "instance_id": instance_id})
                 else:
-                    payload = image_tapped_feedback(command)
+                    payload = image_tapped_feedback(command) or non_object_tapped_feedback(command)
                     if payload is None:
                         return False
                 goal_handle = goal_state["goal_handle"]

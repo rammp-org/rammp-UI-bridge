@@ -241,9 +241,10 @@ the goal by itself (§2, point 3).
 }
 ```
 
-`event_type` is `"object_tapped"` or `"image_tapped"` (below); the key
-exists so future event types (e.g. a drag/gesture) can be added without a
-new feedback field. Ignore the ones you don't handle.
+`event_type` is `"object_tapped"`, `"image_tapped"`, or
+`"non_object_tapped"` (both below); the key exists so future event types
+(e.g. a drag/gesture) can be added without a new feedback field. Ignore
+the ones you don't handle.
 
 - `stream_id`: present when UE knows where the object was tapped. Its form
   depends on where the tap was, so don't compare it with your objects'
@@ -287,8 +288,25 @@ a place that has no box:
   them.
 - It does not change the selection: the highlighted object stays as it
   was until you send a new `selected_instance_id`.
-- A tap on a box you offered is still `object_tapped`. A tap off every
-  object in the 3D view has no pixel and is not reported.
+- A tap on a box you offered is still `object_tapped`.
+
+A tap off everything else -- the 3D view away from every object, or a
+non-button area of the panel -- has no pixel at all and is reported as
+`non_object_tapped` (rammp-org/rammp-UI-bridge#28):
+
+```jsonc
+{
+  "event_type": "non_object_tapped",
+  "stream_id": "scene"  // optional: present only if UE sent one
+}
+```
+
+- Same "does not change the selection" rule as `image_tapped` -- this is
+  purely feedback. Whether a tap with nothing under it should deselect is
+  a decision for whoever holds the goal (e.g. the Orchestrator's own
+  browse session, rammp-org/rammp-orchestrator#24), not this bridge.
+- This is UE's own "tap off to deselect" gesture; the lack of a
+  `tap_point` (as opposed to `image_tapped`'s pixel) is what identifies it.
 
 ---
 

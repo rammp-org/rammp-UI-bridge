@@ -262,6 +262,8 @@ string feedback_json
 # its frame) and "image_size": [width, height] (that frame). A tap on a
 # camera image away from every offered object is
 # {"event_type": "image_tapped", "tap_point", "image_size"} plus "stream_id".
+# A tap off everything else, with no pixel at all, is
+# {"event_type": "non_object_tapped"} plus "stream_id" if UE sent one.
 # See USER_INPUT_JSON_SCHEMA.md §5.
 ```
 
@@ -900,10 +902,12 @@ one of its `panel_json`'s `button_id`s). A matching `object_tapped` is
 consumed as feedback (the goal stays open, §3.1.1 point 3); a matching
 `button_press` completes the goal. An `object_tapped` with an empty
 `instance_id` and a `tap_point` (a tap on a camera image away from every
-object) goes to the open goal as `image_tapped` feedback, whatever that
-goal offers. If no goal is open, or the tapped ID
-doesn't match what it's offering, the bridge logs a warning and drops the
-command -- nobody is currently offering that tap, since exactly one
+object) goes to the open goal as `image_tapped` feedback; one with an
+empty `instance_id` and no `tap_point` (a tap off everything else) goes to
+it as `non_object_tapped` feedback (rammp-org/rammp-UI-bridge#28) --
+either way, whatever that goal offers. If no goal is open, or the tapped
+ID doesn't match what it's offering, the bridge logs a warning and drops
+the command -- nobody is currently offering that tap, since exactly one
 caller (the Orchestrator or one executing engine) ever holds `ui_control`
 at a time (§3.1.1).
 

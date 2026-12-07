@@ -229,7 +229,13 @@ plus `stream_id`, and for a tap on a camera image `tap_point` `[x, y]` and
 cups before deciding. A tap on the camera overlay's image away from every
 object you offered arrives as `{"event_type": "image_tapped", "tap_point":
 [x, y], "image_size": [w, h]}` plus `stream_id`: use it when the user
-points at a place rather than an object. On each object tap, update your
+points at a place rather than an object. A tap off everything else (no
+pixel at all -- the 3D view away from every object, or a non-button panel
+area) arrives as `{"event_type": "non_object_tapped"}` plus `stream_id` if
+UE sent one (rammp-org/rammp-UI-bridge#28); neither changes your tracked
+selection by itself -- that's your call to make (or the Orchestrator's,
+rammp-org/rammp-orchestrator#24, for its own browse session). On each
+object tap, update your
 own tracked "currently selected" state and tell the bridge to reflect it (highlight + message
 change), via `UpdateUserInputPanel.srv`:
 
@@ -357,7 +363,9 @@ All in `rammp-interfaces-ros2`:
   JSON `{"event_type": "object_tapped", "instance_id": str}`, plus optional
   `stream_id`, `tap_point` `[x, y]` and `image_size` `[w, h]`; or
   `{"event_type": "image_tapped", "tap_point", "image_size"}` for a tap on
-  a camera image away from every object), result
+  a camera image away from every object; or `{"event_type":
+  "non_object_tapped"}` for a tap off everything else, with no pixel),
+  result
   (`result_json` -- JSON `{"status": "button", "button_id": str}` or
   `{"status": "cancelled"}`).
 - `rammp_ui_bridge_interfaces/srv/UpdateUserInputPanel` -- request

@@ -81,8 +81,7 @@ def test_a_tap_on_an_offered_object_is_still_object_tapped():
     ]
 
 
-def test_a_deselect_and_a_tap_on_an_unoffered_object_are_still_dropped():
-    for command in ({"event_type": "object_tapped", "instance_id": ""}, {**IMAGE_TAP, "instance_id": "cup_9"}):
-        consumed, published, _ = _resolve(command)
-        assert not consumed
-        assert published == []
+def test_a_tap_on_an_unoffered_object_is_still_dropped():
+    consumed, published, _ = _resolve({**IMAGE_TAP, "instance_id": "cup_9"})
+    assert not consumed
+    assert published == []
