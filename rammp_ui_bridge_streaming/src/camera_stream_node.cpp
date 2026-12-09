@@ -28,6 +28,13 @@
 // RammsStreaming's sink decodes off UE's game thread. With it false -- for a
 // RammsUI whose sink cannot decode JPEG -- each camera's thread decodes its
 // newest frame to BGRA8 here instead; see FisheyeCamera below.
+//
+// And the wrist camera's RGB-D (forward_wrist_camera, default true), the same
+// way as the scene camera's but on channels of its own
+// (wrist_camera_color_channel / wrist_camera_depth_channel, default 3 and 4) as
+// camera/wrist/color and camera/wrist/depth in group camera/wrist, so RammsUI
+// shows both cameras in 3D at once. The wrist camera moves with the arm, so
+// its pose is looked up from TF at each frame's own stamp; see RgbdCamera.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -79,6 +86,15 @@ const char kOverlayColorStreamId[] = "engine/overlay";
 const char kSceneGroup[] = "camera/scene";
 const char kOverlayGroup[] = "overlay";
 
+// The wrist camera (the OAK on the arm's sensor puck): its own channels, so its
+// frames never replace the scene camera's in the sender's per-channel queue.
+// Clear of the scene camera's and the overlay's (0-2) and of the fisheyes' (10+).
+constexpr int kDefaultWristColorChannel = 3;
+constexpr int kDefaultWristDepthChannel = 4;
+const char kWristColorStreamId[] = "camera/wrist/color";
+const char kWristDepthStreamId[] = "camera/wrist/depth";
+const char kWristGroup[] = "camera/wrist";
+
 // The chair's six GMSL fisheyes (rammp-deployments' sheppy-manifest.yaml):
 // /<name>/image_raw/compressed and /<name>/camera_info, frames <name> and
 // <name>_optical_frame. Each goes out on its own channel, from
@@ -128,7 +144,7 @@ StreamMeta::Intrinsics pinhole_intrinsics(double fx, double fy, double cx, doubl
 // Synthetic placeholder intrinsics (§7 fallback) -- a simple pinhole model
 // assuming square pixels and the given horizontal FOV, principal point at
 // the image center. Only ever used when no real CameraInfo has arrived
-// yet; clearly logged as "FAKE" wherever reported (see on_scene_depth) so
+// yet; clearly logged as "FAKE" wherever reported (see on_rgbd_depth) so
 // it's never mistaken for an actual calibration.
 StreamMeta::Intrinsics fake_intrinsics(uint32_t width, uint32_t height, double hfov_deg)
 {
@@ -250,6 +266,23 @@ public:
     this->declare_parameter<double>("fisheye_scale", 1.0);
     this->declare_parameter<bool>("fisheye_send_compressed", true);
     this->declare_parameter<int>("fisheye_channel_base", kDefaultFisheyeChannelBase);
+    // The wrist camera's RGB-D -- see RgbdCamera. Its pose is that of the frame
+    // its images are stamped in (an optical frame, the depth registered to the
+    // colour) unless wrist_camera_tf_frame names a body frame to use instead,
+    // as scene_camera_tf_frame does for the scene camera; either is looked up
+    // at the frame's own stamp, since the camera moves with the arm.
+    this->declare_parameter<bool>("forward_wrist_camera", true);
+    this->declare_parameter<std::string>(
+      "wrist_camera_color_topic", "/wrist_camera/color/image_raw");
+    this->declare_parameter<std::string>(
+      "wrist_camera_color_camera_info_topic", "/wrist_camera/color/camera_info");
+    this->declare_parameter<std::string>(
+      "wrist_camera_depth_topic", "/wrist_camera/depth/image_rect_raw");
+    this->declare_parameter<std::string>(
+      "wrist_camera_depth_camera_info_topic", "/wrist_camera/depth/camera_info");
+    this->declare_parameter<std::string>("wrist_camera_tf_frame", "");
+    this->declare_parameter<int>("wrist_camera_color_channel", kDefaultWristColorChannel);
+    this->declare_parameter<int>("wrist_camera_depth_channel", kDefaultWristDepthChannel);
 
     const auto ue_host = this->get_parameter("ue_host").as_string();
     const auto ue_stream_port =
@@ -260,7 +293,6 @@ public:
     sender_ = std::make_unique<StreamSender>(ue_host, ue_stream_port);
 
     tf_base_frame_ = this->get_parameter("tf_base_frame").as_string();
-    scene_camera_tf_frame_ = this->get_parameter("scene_camera_tf_frame").as_string();
     use_fake_depth_metadata_fallback_ =
       this->get_parameter("use_fake_depth_metadata_fallback").as_bool();
     fake_intrinsics_hfov_deg_ = this->get_parameter("fake_intrinsics_hfov_deg").as_double();
@@ -272,24 +304,27 @@ public:
 
     auto qos = rclcpp::QoS(rclcpp::SensorDataQoS());
 
-    scene_color_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-      this->get_parameter("scene_camera_color_topic").as_string(), qos,
-      [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {on_scene_color(msg);});
-    scene_depth_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-      this->get_parameter("scene_camera_depth_topic").as_string(), qos,
-      [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {on_scene_depth(msg);});
-    scene_depth_camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
-      this->get_parameter("scene_camera_depth_camera_info_topic").as_string(), qos,
-      [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
-        std::lock_guard<std::mutex> lock(camera_info_mutex_);
-        latest_scene_depth_camera_info_ = msg;
-      });
-    scene_color_camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
-      this->get_parameter("scene_camera_color_camera_info_topic").as_string(), qos,
-      [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
-        std::lock_guard<std::mutex> lock(camera_info_mutex_);
-        latest_scene_color_camera_info_ = msg;
-      });
+    // The scene camera: exactly as before the wrist camera -- channels 0/1, the
+    // pose of scene_camera_tf_frame (a body frame), the latest one, waited for
+    // up to a second.
+    scene_ = std::make_unique<RgbdCamera>();
+    scene_->name = "scene";
+    scene_->display_name = "Scene camera";
+    scene_->group = kSceneGroup;
+    scene_->color_stream_id = kSceneColorStreamId;
+    scene_->depth_stream_id = kSceneDepthStreamId;
+    scene_->color_channel = kSceneColorChannel;
+    scene_->depth_channel = kSceneDepthChannel;
+    scene_->tf_frame = this->get_parameter("scene_camera_tf_frame").as_string();
+    scene_->moving = false;
+    create_rgbd_camera(
+      *scene_, qos, this->get_parameter("scene_camera_color_topic").as_string(),
+      this->get_parameter("scene_camera_color_camera_info_topic").as_string(),
+      this->get_parameter("scene_camera_depth_topic").as_string(),
+      this->get_parameter("scene_camera_depth_camera_info_topic").as_string());
+
+    create_wrist_camera(qos);
+
     overlay_sub_ = this->create_subscription<rammp_ui_bridge_interfaces::msg::EngineOverlayImage>(
       this->get_parameter("engine_overlay_topic").as_string(), qos,
       [this](rammp_ui_bridge_interfaces::msg::EngineOverlayImage::ConstSharedPtr msg) {
@@ -406,22 +441,135 @@ private:
     }
   }
 
-  void on_scene_color(const sensor_msgs::msg::Image::ConstSharedPtr & msg)
+  // --------------------------------------------------------------------
+  // RGB-D cameras: the scene camera and the wrist camera. Each forwards its
+  // colour and its depth on two channels of its own, in group camera/<name>,
+  // with the intrinsics of each image's own CameraInfo and the camera's pose
+  // relative to tf_base_frame_ (§7), so RammsUI can reproject the pixels into
+  // the chair's world -- and, both being sent, show both in 3D at once.
+  //
+  // The pose: of tf_frame (a body frame, as scene_camera_tf_frame is), or with
+  // tf_frame empty of the frame each image is stamped in (its header.frame_id,
+  // an optical frame, turned to the body frame UE's cameras face along). A
+  // camera that does not move (the scene camera, on its mount) takes the
+  // latest pose; a moving one (the wrist camera, on the arm) the pose at the
+  // frame's own stamp, or the latest when TF has not caught up with the frame
+  // yet, so a frame is never held back waiting for TF.
+  // --------------------------------------------------------------------
+  struct RgbdCamera
   {
-    // Same best-effort intrinsics/extrinsics attachment as on_scene_depth
+    std::string name;           // "scene", "wrist": the logs' name for it
+    std::string display_name;   // "Scene camera": the name RammsUI shows
+    std::string group;
+    std::string color_stream_id;
+    std::string depth_stream_id;
+    uint16_t color_channel{0};
+    uint16_t depth_channel{1};
+    std::string tf_frame;       // empty: each image's own (optical) frame_id
+    bool moving{false};
+
+    rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr color_sub;
+    rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub;
+    rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr color_info_sub;
+    rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr depth_info_sub;
+
+    std::mutex info_mutex;
+    sensor_msgs::msg::CameraInfo::ConstSharedPtr color_info;
+    sensor_msgs::msg::CameraInfo::ConstSharedPtr depth_info;
+
+    std::mutex extrinsics_mutex;
+    std::optional<StreamMeta::Extrinsics> last_extrinsics;
+
+    // Per-stream frame counters, logged (first frame + every 100th) so a
+    // frame's exact outgoing header/metadata can be checked against what UE
+    // actually receives when diagnosing a "connected but UE renders nothing"
+    // report.
+    std::atomic<uint64_t> color_frames{0};
+    std::atomic<uint64_t> depth_frames{0};
+  };
+
+  void create_rgbd_camera(
+    RgbdCamera & cam, const rclcpp::QoS & qos, const std::string & color_topic,
+    const std::string & color_info_topic, const std::string & depth_topic,
+    const std::string & depth_info_topic)
+  {
+    RgbdCamera * raw_cam = &cam;
+    cam.color_sub = this->create_subscription<sensor_msgs::msg::Image>(
+      color_topic, qos,
+      [this, raw_cam](sensor_msgs::msg::Image::ConstSharedPtr msg) {on_rgbd_color(*raw_cam, msg);});
+    cam.depth_sub = this->create_subscription<sensor_msgs::msg::Image>(
+      depth_topic, qos,
+      [this, raw_cam](sensor_msgs::msg::Image::ConstSharedPtr msg) {on_rgbd_depth(*raw_cam, msg);});
+    cam.depth_info_sub = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+      depth_info_topic, qos,
+      [raw_cam](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(raw_cam->info_mutex);
+        raw_cam->depth_info = msg;
+      });
+    cam.color_info_sub = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+      color_info_topic, qos,
+      [raw_cam](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(raw_cam->info_mutex);
+        raw_cam->color_info = msg;
+      });
+  }
+
+  void create_wrist_camera(const rclcpp::QoS & qos)
+  {
+    if (!this->get_parameter("forward_wrist_camera").as_bool()) {
+      RCLCPP_INFO(this->get_logger(), "wrist camera: not forwarded (forward_wrist_camera is false)");
+      return;
+    }
+    const int64_t color_channel = this->get_parameter("wrist_camera_color_channel").as_int();
+    const int64_t depth_channel = this->get_parameter("wrist_camera_depth_channel").as_int();
+    const auto clash = rgbd_channel_problem(
+      color_channel, depth_channel, kOverlayColorChannel + 1);
+    if (!clash.empty()) {
+      RCLCPP_ERROR(
+        this->get_logger(), "wrist camera: %s; the wrist camera is not forwarded", clash.c_str());
+      return;
+    }
+    wrist_ = std::make_unique<RgbdCamera>();
+    wrist_->name = "wrist";
+    wrist_->display_name = "Wrist camera";
+    wrist_->group = kWristGroup;
+    wrist_->color_stream_id = kWristColorStreamId;
+    wrist_->depth_stream_id = kWristDepthStreamId;
+    wrist_->color_channel = static_cast<uint16_t>(color_channel);
+    wrist_->depth_channel = static_cast<uint16_t>(depth_channel);
+    wrist_->tf_frame = this->get_parameter("wrist_camera_tf_frame").as_string();
+    wrist_->moving = true;
+    const auto color_topic = this->get_parameter("wrist_camera_color_topic").as_string();
+    const auto depth_topic = this->get_parameter("wrist_camera_depth_topic").as_string();
+    create_rgbd_camera(
+      *wrist_, qos, color_topic,
+      this->get_parameter("wrist_camera_color_camera_info_topic").as_string(), depth_topic,
+      this->get_parameter("wrist_camera_depth_camera_info_topic").as_string());
+    RCLCPP_INFO(
+      this->get_logger(),
+      "wrist camera: color='%s' -> channel %u '%s', depth='%s' -> channel %u '%s', pose of %s "
+      "at each frame's stamp",
+      color_topic.c_str(), wrist_->color_channel, wrist_->color_stream_id.c_str(),
+      depth_topic.c_str(), wrist_->depth_channel, wrist_->depth_stream_id.c_str(),
+      wrist_->tf_frame.empty() ? "each image's frame_id" : ("'" + wrist_->tf_frame + "'").c_str());
+  }
+
+  void on_rgbd_color(RgbdCamera & cam, const sensor_msgs::msg::Image::ConstSharedPtr & msg)
+  {
+    // Same best-effort intrinsics/extrinsics attachment as on_rgbd_depth
     // (§7): the color frame's own CameraInfo (not the depth one) for
-    // intrinsics, and the shared scene-camera TF pose for extrinsics, so UE
-    // can reproject color pixels into world space too.
+    // intrinsics, and the camera's TF pose for extrinsics, so UE can
+    // reproject color pixels into world space too.
     std::optional<StreamMeta::Intrinsics> intrinsics;
     bool intrinsics_is_fake = false;
     {
-      std::lock_guard<std::mutex> lock(camera_info_mutex_);
-      if (latest_scene_color_camera_info_) {
-        const auto & k = latest_scene_color_camera_info_->k;
+      std::lock_guard<std::mutex> lock(cam.info_mutex);
+      if (cam.color_info) {
+        const auto & k = cam.color_info->k;
         intrinsics = pinhole_intrinsics(k[0], k[4], k[2], k[5]);
       }
     }
-    std::optional<StreamMeta::Extrinsics> transform = lookup_scene_camera_extrinsics();
+    std::optional<StreamMeta::Extrinsics> transform = lookup_rgbd_extrinsics(cam, msg->header);
     bool transform_is_fake = false;
     if (use_fake_depth_metadata_fallback_) {
       if (!intrinsics) {
@@ -434,68 +582,59 @@ private:
       }
     }
 
-    const uint64_t frame_num = ++scene_color_frame_count_;
+    const uint64_t frame_num = ++cam.color_frames;
     if (frame_num == 1 || frame_num % 100 == 0) {
       RCLCPP_INFO(
         this->get_logger(),
-        "scene color frame #%lu: channel=%u stream_id='%s' group='%s' %ux%u fmt='%s' "
+        "%s color frame #%lu: channel=%u stream_id='%s' group='%s' %ux%u fmt='%s' "
         "data_bytes=%zu intrinsics=%s transform=%s connected=%s",
-        static_cast<unsigned long>(frame_num), kSceneColorChannel, kSceneColorStreamId,
-        kSceneGroup, msg->width, msg->height, msg->encoding.c_str(), msg->data.size(),
+        cam.name.c_str(), static_cast<unsigned long>(frame_num), cam.color_channel,
+        cam.color_stream_id.c_str(), cam.group.c_str(), msg->width, msg->height,
+        msg->encoding.c_str(), msg->data.size(),
         intrinsics ? (intrinsics_is_fake ? "FAKE" : "present") : "MISSING",
         transform ? (transform_is_fake ? "FAKE" : "present") : "MISSING",
         sender_->is_connected() ? "true" : "false");
-      if (intrinsics) {
-        RCLCPP_INFO(
-          this->get_logger(), "  intrinsics: fx=%.3f fy=%.3f cx=%.3f cy=%.3f",
-          intrinsics->fx, intrinsics->fy, intrinsics->cx, intrinsics->cy);
-      }
-      if (transform) {
-        RCLCPP_INFO(
-          this->get_logger(),
-          "  transform (%s): x=%.3f y=%.3f z=%.3f roll=%.3f pitch=%.3f yaw=%.3f",
-          transform->space.c_str(), transform->x, transform->y, transform->z,
-          transform->roll, transform->pitch, transform->yaw);
-      }
+      log_metadata(intrinsics, transform);
     }
     if (!sender_->is_connected()) {
       return;
     }
 
     StreamMeta meta;
-    meta.group = kSceneGroup;
+    meta.group = cam.group;
     meta.role = "color";
-    meta.stream_id = kSceneColorStreamId;
-    meta.name = "Scene camera";
+    meta.stream_id = cam.color_stream_id;
+    meta.name = cam.display_name;
     meta.intrinsics = intrinsics;
     meta.transform = transform;
     try {
       sender_->send_image(
-        kSceneColorChannel, msg->data.data(), msg->data.size(), msg->width, msg->height,
+        cam.color_channel, msg->data.data(), msg->data.size(), msg->width, msg->height,
         msg->encoding, meta);
     } catch (const std::exception & exc) {
       RCLCPP_WARN(
-        this->get_logger(), "failed to forward scene camera color frame to UE: %s", exc.what());
+        this->get_logger(), "failed to forward %s camera color frame to UE: %s", cam.name.c_str(),
+        exc.what());
     }
   }
 
-  void on_scene_depth(const sensor_msgs::msg::Image::ConstSharedPtr & msg)
+  void on_rgbd_depth(RgbdCamera & cam, const sensor_msgs::msg::Image::ConstSharedPtr & msg)
   {
     // §7: attach this depth frame's own intrinsics (from its CameraInfo)
-    // and the scene camera's extrinsics (TF pose relative to tf_base_frame_)
+    // and the camera's extrinsics (TF pose relative to tf_base_frame_)
     // so UE can reproject depth pixels into world space. Both are
     // best-effort -- a frame is still forwarded (bare depth, no 3D
     // placement) if either hasn't resolved yet.
     std::optional<StreamMeta::Intrinsics> intrinsics;
     bool intrinsics_is_fake = false;
     {
-      std::lock_guard<std::mutex> lock(camera_info_mutex_);
-      if (latest_scene_depth_camera_info_) {
-        const auto & k = latest_scene_depth_camera_info_->k;
+      std::lock_guard<std::mutex> lock(cam.info_mutex);
+      if (cam.depth_info) {
+        const auto & k = cam.depth_info->k;
         intrinsics = pinhole_intrinsics(k[0], k[4], k[2], k[5]);
       }
     }
-    std::optional<StreamMeta::Extrinsics> transform = lookup_scene_camera_extrinsics();
+    std::optional<StreamMeta::Extrinsics> transform = lookup_rgbd_extrinsics(cam, msg->header);
     bool transform_is_fake = false;
     if (use_fake_depth_metadata_fallback_) {
       if (!intrinsics) {
@@ -508,89 +647,114 @@ private:
       }
     }
 
-    const uint64_t frame_num = ++scene_depth_frame_count_;
+    const uint64_t frame_num = ++cam.depth_frames;
     if (frame_num == 1 || frame_num % 100 == 0) {
       RCLCPP_INFO(
         this->get_logger(),
-        "scene depth frame #%lu: channel=%u stream_id='%s' group='%s' %ux%u encoding='%s' "
+        "%s depth frame #%lu: channel=%u stream_id='%s' group='%s' %ux%u encoding='%s' "
         "data_bytes=%zu intrinsics=%s transform=%s connected=%s",
-        static_cast<unsigned long>(frame_num), kSceneDepthChannel, kSceneDepthStreamId,
-        kSceneGroup, msg->width, msg->height, msg->encoding.c_str(), msg->data.size(),
+        cam.name.c_str(), static_cast<unsigned long>(frame_num), cam.depth_channel,
+        cam.depth_stream_id.c_str(), cam.group.c_str(), msg->width, msg->height,
+        msg->encoding.c_str(), msg->data.size(),
         intrinsics ? (intrinsics_is_fake ? "FAKE" : "present") : "MISSING",
         transform ? (transform_is_fake ? "FAKE" : "present") : "MISSING",
         sender_->is_connected() ? "true" : "false");
-      if (intrinsics) {
-        RCLCPP_INFO(
-          this->get_logger(), "  intrinsics: fx=%.3f fy=%.3f cx=%.3f cy=%.3f",
-          intrinsics->fx, intrinsics->fy, intrinsics->cx, intrinsics->cy);
-      }
-      if (transform) {
-        RCLCPP_INFO(
-          this->get_logger(),
-          "  transform (%s): x=%.3f y=%.3f z=%.3f roll=%.3f pitch=%.3f yaw=%.3f",
-          transform->space.c_str(), transform->x, transform->y, transform->z,
-          transform->roll, transform->pitch, transform->yaw);
-      }
+      log_metadata(intrinsics, transform);
     }
 
     if (!sender_->is_connected()) {
       return;
     }
 
+    StreamMeta meta;
+    meta.group = cam.group;
+    meta.role = "depth";
+    meta.stream_id = cam.depth_stream_id;
+    meta.name = cam.display_name + " depth";
+    meta.intrinsics = intrinsics;
+    meta.transform = transform;
     try {
       if (is_uint16_depth_encoding(msg->encoding)) {
-        StreamMeta meta;
-        meta.group = kSceneGroup;
-        meta.role = "depth";
-        meta.stream_id = kSceneDepthStreamId;
-        meta.name = "Scene camera depth";
-        meta.intrinsics = intrinsics;
-        meta.transform = transform;
         sender_->send_depth_uint16(
-          kSceneDepthChannel, msg->data.data(), msg->data.size(), msg->width, msg->height, meta);
+          cam.depth_channel, msg->data.data(), msg->data.size(), msg->width, msg->height, meta);
       } else {
         // Non-uint16-mm encodings (e.g. 32FC1 metres): passthrough as
         // generic image data, same as ui_bridge_node.py's else branch.
-        StreamMeta meta;
-        meta.group = kSceneGroup;
-        meta.role = "depth";
-        meta.stream_id = kSceneDepthStreamId;
-        meta.name = "Scene camera depth";
-        meta.intrinsics = intrinsics;
-        meta.transform = transform;
         sender_->send_image(
-          kSceneDepthChannel, msg->data.data(), msg->data.size(), msg->width, msg->height,
+          cam.depth_channel, msg->data.data(), msg->data.size(), msg->width, msg->height,
           msg->encoding, meta);
       }
     } catch (const std::exception & exc) {
       RCLCPP_WARN(
-        this->get_logger(), "failed to forward scene camera depth frame to UE: %s", exc.what());
+        this->get_logger(), "failed to forward %s camera depth frame to UE: %s", cam.name.c_str(),
+        exc.what());
     }
   }
 
-  /// Looks up the scene camera's current pose relative to tf_base_frame_,
-  /// converted to the UE-metadata shape via tf_to_ue_extrinsics(). Returns
-  /// the last successfully-resolved pose (or nullopt if there's never been
-  /// one) rather than nullopt on a transient lookup failure -- e.g. the
+  void log_metadata(
+    const std::optional<StreamMeta::Intrinsics> & intrinsics,
+    const std::optional<StreamMeta::Extrinsics> & transform)
+  {
+    if (intrinsics) {
+      RCLCPP_INFO(
+        this->get_logger(), "  intrinsics: fx=%.3f fy=%.3f cx=%.3f cy=%.3f",
+        intrinsics->fx, intrinsics->fy, intrinsics->cx, intrinsics->cy);
+    }
+    if (transform) {
+      RCLCPP_INFO(
+        this->get_logger(),
+        "  transform (%s): x=%.3f y=%.3f z=%.3f roll=%.3f pitch=%.3f yaw=%.3f",
+        transform->space.c_str(), transform->x, transform->y, transform->z,
+        transform->roll, transform->pitch, transform->yaw);
+    }
+  }
+
+  /// The camera's pose relative to tf_base_frame_, converted to the UE-metadata
+  /// shape via tf_to_ue_extrinsics() -- see RgbdCamera for which frame and when.
+  /// Returns the last successfully-resolved pose (or nullopt if there's never
+  /// been one) rather than nullopt on a transient lookup failure -- e.g. the
   /// camera's static transform not having been broadcast yet right after
   /// startup -- same "keep stale rather than drop" convention the Gen1
   /// prototype bridge's own camera-extrinsics lookup used.
-  std::optional<StreamMeta::Extrinsics> lookup_scene_camera_extrinsics()
+  std::optional<StreamMeta::Extrinsics> lookup_rgbd_extrinsics(
+    RgbdCamera & cam, const std_msgs::msg::Header & header)
   {
+    const bool optical = cam.tf_frame.empty();
+    const std::string & frame = optical ? header.frame_id : cam.tf_frame;
+    if (frame.empty()) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 5000,
+        "%s camera: its images have no frame_id and no tf frame is set; sent without a new pose",
+        cam.name.c_str());
+      std::lock_guard<std::mutex> lock(cam.extrinsics_mutex);
+      return cam.last_extrinsics;
+    }
     try {
-      const auto transform = tf_buffer_->lookupTransform(
-        tf_base_frame_, scene_camera_tf_frame_, tf2::TimePointZero,
-        tf2::durationFromSec(1.0));
-      std::lock_guard<std::mutex> lock(extrinsics_mutex_);
-      last_scene_extrinsics_ = tf_to_ue_extrinsics(transform);
-      return last_scene_extrinsics_;
+      geometry_msgs::msg::TransformStamped transform;
+      if (cam.moving) {
+        try {
+          transform = tf_buffer_->lookupTransform(
+            tf_base_frame_, frame, tf2_ros::fromMsg(header.stamp), tf2::durationFromSec(0.0));
+        } catch (const tf2::ExtrapolationException &) {
+          // The frame is newer (or older) than the TF buffer holds: the latest
+          // pose, rather than holding the frame back for TF.
+          transform = tf_buffer_->lookupTransform(
+            tf_base_frame_, frame, tf2::TimePointZero, tf2::durationFromSec(0.0));
+        }
+      } else {
+        transform = tf_buffer_->lookupTransform(
+          tf_base_frame_, frame, tf2::TimePointZero, tf2::durationFromSec(1.0));
+      }
+      std::lock_guard<std::mutex> lock(cam.extrinsics_mutex);
+      cam.last_extrinsics = tf_to_ue_extrinsics(transform, optical);
+      return cam.last_extrinsics;
     } catch (const tf2::TransformException & exc) {
       RCLCPP_WARN_THROTTLE(
         this->get_logger(), *this->get_clock(), 5000,
         "TF2 lookup failed for '%s' -> '%s': %s",
-        tf_base_frame_.c_str(), scene_camera_tf_frame_.c_str(), exc.what());
-      std::lock_guard<std::mutex> lock(extrinsics_mutex_);
-      return last_scene_extrinsics_;
+        tf_base_frame_.c_str(), frame.c_str(), exc.what());
+      std::lock_guard<std::mutex> lock(cam.extrinsics_mutex);
+      return cam.last_extrinsics;
     }
   }
 
@@ -726,6 +890,17 @@ private:
         this->get_logger(), "fisheye_channel_base %ld would put fisheyes on the scene camera's "
         "and overlay's channels (0-2); fisheye cameras are not forwarded",
         static_cast<long>(channel_base));
+      return;
+    }
+    if (wrist_ && (channel_in_run(wrist_->color_channel, channel_base, wanted.size()) ||
+      channel_in_run(wrist_->depth_channel, channel_base, wanted.size())))
+    {
+      // Same reason: a shared channel would make the two cameras replace each other's frames.
+      RCLCPP_ERROR(
+        this->get_logger(), "fisheye channels %ld-%ld take the wrist camera's (%u, %u); fisheye "
+        "cameras are not forwarded", static_cast<long>(channel_base),
+        static_cast<long>(channel_base + static_cast<int64_t>(wanted.size()) - 1),
+        wrist_->color_channel, wrist_->depth_channel);
       return;
     }
 
@@ -1024,32 +1199,20 @@ private:
   std::atomic<bool> reconnect_shutdown_{true};
   std::thread reconnect_thread_;
 
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr scene_color_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr scene_color_camera_info_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr scene_depth_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr scene_depth_camera_info_sub_;
+  // The RGB-D cameras (RgbdCamera); wrist_ is null when it is not forwarded.
+  std::unique_ptr<RgbdCamera> scene_;
+  std::unique_ptr<RgbdCamera> wrist_;
   rclcpp::Subscription<rammp_ui_bridge_interfaces::msg::EngineOverlayImage>::SharedPtr
     overlay_sub_;
 
   // §7 depth intrinsics/extrinsics state.
   std::string tf_base_frame_;
-  std::string scene_camera_tf_frame_;
   bool use_fake_depth_metadata_fallback_{true};
   double fake_intrinsics_hfov_deg_{60.0};
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
-  std::mutex camera_info_mutex_;
-  sensor_msgs::msg::CameraInfo::ConstSharedPtr latest_scene_depth_camera_info_;
-  sensor_msgs::msg::CameraInfo::ConstSharedPtr latest_scene_color_camera_info_;
-  std::mutex extrinsics_mutex_;
-  std::optional<StreamMeta::Extrinsics> last_scene_extrinsics_;
 
-  // Per-stream frame counters, logged (first frame + every 100th) so a
-  // frame's exact outgoing header/metadata can be checked against what UE
-  // actually receives when diagnosing a "connected but UE renders nothing"
-  // report.
-  std::atomic<uint64_t> scene_color_frame_count_{0};
-  std::atomic<uint64_t> scene_depth_frame_count_{0};
+  // Logged like the RGB-D cameras' (RgbdCamera::color_frames).
   std::atomic<uint64_t> overlay_frame_count_{0};
 
   std::vector<std::unique_ptr<FisheyeCamera>> fisheyes_;

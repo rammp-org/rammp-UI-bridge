@@ -154,6 +154,16 @@ private:
   std::optional<Clock::time_point> last_;
 };
 
+/// Why an RGB-D camera's colour and depth channels cannot be used, or "" when
+/// they can: each must be an RMSS channel (0-65535), the two must differ, and
+/// neither may be below `first_free` -- the channels the scene camera and the
+/// overlay already have (0-2), whose queued frames a shared channel would
+/// replace (the sender keeps one frame waiting per channel).
+std::string rgbd_channel_problem(int64_t color_channel, int64_t depth_channel, int64_t first_free);
+
+/// Whether `channel` is one of the `count` channels from `base` (the fisheyes').
+bool channel_in_run(int64_t channel, int64_t base, std::size_t count);
+
 }  // namespace rammp_ui_bridge_streaming
 
 #endif  // RAMMP_UI_BRIDGE_STREAMING__CAMERA_FRAMES_HPP_

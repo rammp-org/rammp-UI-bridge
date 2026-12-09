@@ -394,3 +394,24 @@ TEST(CameraFrames, CompressionFlagsMatchTheProtocol)
   EXPECT_EQ(rmss::compression_flags(rmss::Compression::kJpeg), 0x5);
   EXPECT_EQ(rmss::compression_flags(rmss::Compression::kPng), 0x7);
 }
+
+TEST(CameraFrames, AnRgbdCameraNeedsTwoChannelsOfItsOwn)
+{
+  // The wrist camera's defaults, clear of the scene camera's and the overlay's (0-2).
+  EXPECT_EQ(rmss::rgbd_channel_problem(3, 4, 3), "");
+  EXPECT_NE(rmss::rgbd_channel_problem(4, 4, 3), "");      // colour and depth share one
+  EXPECT_NE(rmss::rgbd_channel_problem(2, 4, 3), "");      // the overlay's
+  EXPECT_NE(rmss::rgbd_channel_problem(3, 0, 3), "");      // the scene camera's
+  EXPECT_NE(rmss::rgbd_channel_problem(-1, 4, 3), "");     // not a channel
+  EXPECT_NE(rmss::rgbd_channel_problem(3, 65536, 3), "");  // not a channel
+}
+
+TEST(CameraFrames, ChannelInRunIsTheFisheyesRange)
+{
+  // Six fisheyes from channel 10: 10-15.
+  EXPECT_FALSE(rmss::channel_in_run(9, 10, 6));
+  EXPECT_TRUE(rmss::channel_in_run(10, 10, 6));
+  EXPECT_TRUE(rmss::channel_in_run(15, 10, 6));
+  EXPECT_FALSE(rmss::channel_in_run(16, 10, 6));
+  EXPECT_FALSE(rmss::channel_in_run(10, 10, 0));
+}
