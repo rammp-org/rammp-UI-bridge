@@ -1062,6 +1062,43 @@ not two interchangeable sources:
     pose yet goes out without `transform` (RammsUI does not project it) and
     says so once in the log; once found, the last pose is kept.
 
+- **Wrist camera layer -- RGBD from the wrist camera, always streaming
+  (`camera_stream_node` only).** The OAK on the arm's sensor puck, forwarded
+  exactly as the base layer is but with ids and channels of its own, so
+  RammsUI shows it in 3D alongside the scene camera (its projection manager
+  makes a projector for every colour stream and links the depth stream of the
+  same `group` to it). This is not the overlay layer: an engine that shows the
+  wrist camera as its own close-up still does that through §3.3's arbitrated
+  `engine_overlay_topic`. **Implemented** in `camera_stream_node` (not in
+  `ui_bridge_node`'s Python forwarding).
+  - **Which topics:** `wrist_camera_color_topic` (default
+    `/wrist_camera/color/image_raw`), `wrist_camera_depth_topic`
+    (`/wrist_camera/depth/image_rect_raw`, registered to the colour), and
+    their `CameraInfo`s, `wrist_camera_color_camera_info_topic` /
+    `wrist_camera_depth_camera_info_topic` (`/wrist_camera/color/camera_info`,
+    `/wrist_camera/depth/camera_info`). `forward_wrist_camera:=false`
+    (default true) subscribes to none of them.
+  - **Channels and ids:** `wrist_camera_color_channel` /
+    `wrist_camera_depth_channel` (default 3 / 4; refused, and the wrist
+    camera not forwarded, if they are the same, outside 0-65535 or among the
+    scene camera's and the overlay's 0-2; the fisheyes are not forwarded if
+    their run of channels takes either); `stream_id`
+    `camera/wrist/color` / `camera/wrist/depth`, `group` `camera/wrist`,
+    `role` `color` / `depth`, `name` "Wrist camera" / "Wrist camera depth".
+  - **Pixels and intrinsics:** as the base layer's: colour as it is
+    published (`send_image`), depth as `send_depth_uint16` for `16UC1`/`mono16`,
+    each with its own `CameraInfo`'s `fx`/`fy`/`cx`/`cy`.
+  - **`metadata.transform`:** the pose, in `tf_base_frame`, of the frame each
+    image is stamped in (its `header.frame_id`, the colour optical frame for
+    the OAK driver), turned from optical to body as the fisheyes' is -- or of
+    `wrist_camera_tf_frame` instead when that names a body frame (default
+    empty). Unlike the scene camera's, it is looked up at the frame's own
+    stamp, since the camera moves with the arm (`base_link -> arm_mount ->`
+    the arm's joints `-> arm_end_effector_link -> wrist_camera`); when TF has
+    not caught up with the frame it is the latest pose, and a frame is never
+    held back waiting for TF. With no pose yet it goes out without one (or
+    with the fake one, under `use_fake_depth_metadata_fallback`).
+
 Each layer gets its own channel/`stream_id`, tagged with
 `source`/`role`/`group` metadata so UE can route each frame to the right
 material/viewport (base vs. overlay) -- same conventions as Gen1's

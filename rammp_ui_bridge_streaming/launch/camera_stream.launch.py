@@ -98,6 +98,52 @@ def generate_launch_description():
                     "resized by this before sending (1.0: 1280x800 as published)"
                 ),
             ),
+            DeclareLaunchArgument(
+                "forward_wrist_camera",
+                default_value="true",
+                description=(
+                    "Forward the wrist camera's RGB-D too (camera/wrist/color and camera/wrist/depth), "
+                    "posed from TF at each frame's stamp"
+                ),
+            ),
+            DeclareLaunchArgument(
+                "wrist_camera_color_topic",
+                default_value="/wrist_camera/color/image_raw",
+                description="Wrist camera's raw color image topic",
+            ),
+            DeclareLaunchArgument(
+                "wrist_camera_color_camera_info_topic",
+                default_value="/wrist_camera/color/camera_info",
+                description="Wrist camera's color CameraInfo (its intrinsics)",
+            ),
+            DeclareLaunchArgument(
+                "wrist_camera_depth_topic",
+                default_value="/wrist_camera/depth/image_rect_raw",
+                description="Wrist camera's raw depth image topic (registered to its color)",
+            ),
+            DeclareLaunchArgument(
+                "wrist_camera_depth_camera_info_topic",
+                default_value="/wrist_camera/depth/camera_info",
+                description="Wrist camera's depth CameraInfo (its intrinsics)",
+            ),
+            DeclareLaunchArgument(
+                "wrist_camera_tf_frame",
+                default_value="",
+                description=(
+                    "Body frame the wrist camera's pose is looked up for; empty: each image's own "
+                    "(optical) frame_id"
+                ),
+            ),
+            DeclareLaunchArgument(
+                "wrist_camera_color_channel",
+                default_value="3",
+                description="RMSS channel of the wrist camera's color (not 0-2 or a fisheye's)",
+            ),
+            DeclareLaunchArgument(
+                "wrist_camera_depth_channel",
+                default_value="4",
+                description="RMSS channel of the wrist camera's depth (not 0-2 or a fisheye's)",
+            ),
             Node(
                 package="rammp_ui_bridge_streaming",
                 executable="camera_stream_node",
@@ -130,6 +176,24 @@ def generate_launch_description():
                         ),
                         "engine_overlay_topic": LaunchConfiguration(
                             "engine_overlay_topic"
+                        ),
+                        "forward_wrist_camera": ParameterValue(
+                            LaunchConfiguration("forward_wrist_camera"), value_type=bool
+                        ),
+                        "wrist_camera_color_topic": LaunchConfiguration("wrist_camera_color_topic"),
+                        "wrist_camera_color_camera_info_topic": LaunchConfiguration(
+                            "wrist_camera_color_camera_info_topic"
+                        ),
+                        "wrist_camera_depth_topic": LaunchConfiguration("wrist_camera_depth_topic"),
+                        "wrist_camera_depth_camera_info_topic": LaunchConfiguration(
+                            "wrist_camera_depth_camera_info_topic"
+                        ),
+                        "wrist_camera_tf_frame": LaunchConfiguration("wrist_camera_tf_frame"),
+                        "wrist_camera_color_channel": ParameterValue(
+                            LaunchConfiguration("wrist_camera_color_channel"), value_type=int
+                        ),
+                        "wrist_camera_depth_channel": ParameterValue(
+                            LaunchConfiguration("wrist_camera_depth_channel"), value_type=int
                         ),
                         "forward_fisheye_cameras": LaunchConfiguration(
                             "forward_fisheye_cameras"

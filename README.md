@@ -205,6 +205,15 @@ with its `CameraInfo`'s intrinsics *and lens* (`distortion_model:
 `forward_fisheye_cameras:=false` turns it off. See
 `docs/NODE_INTERFACE.md` §5.2.A, "Fisheye layer".
 
+It forwards the wrist camera's RGB-D too, the same way as the scene camera's:
+`/wrist_camera/color/image_raw` and `/wrist_camera/depth/image_rect_raw`
+(with their `CameraInfo`s' intrinsics) as `camera/wrist/color` and
+`camera/wrist/depth` in group `camera/wrist`, on channels 3 and 4, so
+RammsUI shows both cameras in 3D at once. The wrist camera moves with the
+arm, so its pose (of each image's own frame, in `tf_base_frame`) is looked up
+at the frame's own stamp. `forward_wrist_camera:=false` turns it off. See
+`docs/NODE_INTERFACE.md` §5.2.A, "Wrist camera layer".
+
 An earlier Python prototype that predates this package (built against an
 outdated draft of `docs/NODE_INTERFACE.md`, before the `InteractionPanel`
 redesign) lived in a local, uncommitted workspace folder

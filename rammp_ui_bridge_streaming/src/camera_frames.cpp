@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <exception>
+#include <string>
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -307,6 +308,28 @@ bool FrameThrottle::accept(Clock::time_point now)
   }
   last_ = now;
   return true;
+}
+
+std::string rgbd_channel_problem(int64_t color_channel, int64_t depth_channel, int64_t first_free)
+{
+  const auto not_a_channel = [](int64_t c) {return c < 0 || c > 65535;};
+  if (not_a_channel(color_channel) || not_a_channel(depth_channel)) {
+    return "channels " + std::to_string(color_channel) + " and " + std::to_string(depth_channel) +
+           " are not both RMSS channels (0-65535)";
+  }
+  if (color_channel == depth_channel) {
+    return "colour and depth on the same channel (" + std::to_string(color_channel) + ")";
+  }
+  if (color_channel < first_free || depth_channel < first_free) {
+    return "channels " + std::to_string(color_channel) + " and " + std::to_string(depth_channel) +
+           " take the scene camera's or the overlay's (0-" + std::to_string(first_free - 1) + ")";
+  }
+  return "";
+}
+
+bool channel_in_run(int64_t channel, int64_t base, std::size_t count)
+{
+  return channel >= base && channel < base + static_cast<int64_t>(count);
 }
 
 }  // namespace rammp_ui_bridge_streaming
