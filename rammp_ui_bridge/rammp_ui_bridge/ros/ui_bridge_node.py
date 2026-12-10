@@ -561,6 +561,16 @@ class UiBridgeNode(Node):
         # action's own execute-callback thread.
         self._active_input_lock = threading.Lock()
         self._active_input_goal: dict[str, Any] | None = None
+        # _on_request_user_input_goal builds and stores a goal's state dict
+        # (under _active_input_lock) before returning ACCEPT -- see that
+        # method's docstring for why. _on_request_user_input_execute, which
+        # the framework only invokes afterwards (and whose goal_handle
+        # doesn't exist yet at goal-callback time), looks its own dict back
+        # up here by id(goal_request) rather than via self._active_input_goal,
+        # since _on_ui_acquire_control's abort path may have already cleared
+        # that slot (to free it up for a new goal) in the accept-to-execute
+        # gap -- see _on_request_user_input_execute.
+        self._pending_goal_states: dict[int, dict[str, Any]] = {}
 
         # See use_python_camera_streaming above -- when False, a separate
         # rammp_ui_bridge_streaming (C++) node is forwarding frames to UE
@@ -681,7 +691,7 @@ class UiBridgeNode(Node):
             "~/request_user_input",
             execute_callback=self._on_request_user_input_execute,
             goal_callback=self._on_request_user_input_goal,
-            cancel_callback=lambda goal_handle: CancelResponse.ACCEPT,
+            cancel_callback=self._on_request_user_input_cancel,
             callback_group=self._cb_group,
         )
         self._update_user_input_panel_server = self.create_service(
@@ -1424,6 +1434,16 @@ class UiBridgeNode(Node):
             if goal_state is None:
                 return False
             if cmd in ("select_object", "object_tapped"):
+                # goal_handle is attached by _on_request_user_input_execute,
+                # which the framework only invokes after this goal is
+                # accepted -- _on_request_user_input_goal itself can't set
+                # it yet (see that method). In the (tiny) window between
+                # acceptance and execute() actually running, there's no
+                # goal_handle to publish feedback on yet -- don't consume
+                # the tap, so the normal dispatch table still gets a shot
+                # at it, instead of crashing on a None goal_handle.
+                if goal_state["goal_handle"] is None:
+                    return False
                 instance_id = match_offered_object_id(
                     command.get("instance_id", ""), goal_state["object_ids"]
                 )
@@ -1459,7 +1479,59 @@ class UiBridgeNode(Node):
     # ------------------------------------------------------------------
     # §3.3.2: engine-initiated, Orchestrator-bypassing user input requests
     # ------------------------------------------------------------------
+    def _on_request_user_input_cancel(self, goal_handle) -> CancelResponse:
+        """Always accepts, same as the previous plain lambda, but also frees
+        the active-goal slot immediately rather than leaving that to
+        ``_on_request_user_input_execute``'s own ~20ms poll noticing
+        ``is_cancel_requested`` -- a new goal sent right after this cancel
+        is acknowledged would otherwise still see the (already-doomed) old
+        one as active and be rejected (rammp-org/rammp-UI-bridge#20's third
+        point). Only clears the *slot pointer*, not this goal's own
+        ``event``/``result`` -- execute()'s loop still has to observe
+        ``is_cancel_requested`` itself and call ``goal_handle.canceled()``
+        to end the ROS2 action correctly; pre-setting the event here would
+        make it skip straight past that and wrongly ``succeed()`` instead.
+        Guarded on ``goal_handle`` already being attached (see
+        ``_try_resolve_active_input_goal``'s own ``goal_handle is None``
+        comment) -- a cancel can't meaningfully race in before that happens
+        anyway, since the engine needs the goal_handle accept gave it to
+        even send one."""
+        with self._active_input_lock:
+            if self._active_input_goal is not None and self._active_input_goal.get("goal_handle") is goal_handle:
+                self._active_input_goal = None
+        return CancelResponse.ACCEPT
+
     def _on_request_user_input_goal(self, goal_request) -> GoalResponse:
+        """Builds and records this goal's full state -- and pushes its
+        initial panel/objects to UE -- right here, before returning ACCEPT,
+        instead of leaving both for ``_on_request_user_input_execute``
+        (which the framework only invokes afterwards, on its own thread,
+        whenever it gets around to it).
+
+        Both used to happen in execute(), which opened a window between the
+        engine seeing its goal accepted and execute() actually running: an
+        update the engine sent right on acceptance (``capability_engine``
+        does, via ``_ui_on_goal_response``) could land in that window and be
+        wrongly refused with "no active RequestUserInput goal"
+        (``_on_update_user_input_panel`` only finds a goal via
+        ``self._active_input_goal``, set by execute()) -- which then made
+        the engine open a *second* goal, rejected here as "another engine's
+        goal is already active" (meaning its own first one), orphaning the
+        engine with no goal at all while the bridge still held the first one
+        open (rammp-org/rammp-UI-bridge#20).
+
+        Doing both here instead closes the window outright: the ROS2 action
+        framework only sends this goal's ACCEPT response to the engine once
+        this callback returns, so by construction no update can arrive
+        before ``self._active_input_goal`` already holds this goal's state
+        and UE already has its initial panel/objects -- there's nothing left
+        for an update to race against.
+
+        The real ``goal_handle`` (and thus ``done_event``/cancellation)
+        doesn't exist until after ACCEPT, so it's attached later by
+        ``_on_request_user_input_execute`` -- see that method and
+        ``_try_resolve_active_input_goal``'s ``goal_handle is None`` guard
+        for the (tiny, accept-to-execute) window where it's still absent."""
         self.get_logger().info(
             f"RequestUserInput goal received from '{goal_request.engine_id}'"
         )
@@ -1471,12 +1543,6 @@ class UiBridgeNode(Node):
                 "token doesn't match the current ui_control grant"
             )
             return GoalResponse.REJECT
-        if self._active_input_goal is not None:
-            self.get_logger().warning(
-                f"rejecting RequestUserInput from '{goal_request.engine_id}': "
-                "another engine's goal is already active"
-            )
-            return GoalResponse.REJECT
         request = parse_request_json(goal_request.request_json)
         if not request.get("panel_json") and not request.get("objects"):
             self.get_logger().warning(
@@ -1484,6 +1550,57 @@ class UiBridgeNode(Node):
                 "neither panel_json nor objects set in request_json"
             )
             return GoalResponse.REJECT
+
+        panel_json = request.get("panel_json") or ""
+        objects = request.get("objects") or []
+        selected_instance_id = request.get("selected_instance_id") or ""
+        stream_id = request.get("stream_id") or ""
+        goal_state = {
+            "engine_id": goal_request.engine_id,
+            "token": bytes(goal_request.token),
+            # Attached by _on_request_user_input_execute once the framework
+            # actually hands us a goal_handle -- see its own comment.
+            "goal_handle": None,
+            "button_ids": panel_button_ids(panel_json),
+            "object_ids": frozenset(o.get("instance_id", "") for o in objects),
+            "objects": list(objects),
+            "selected_instance_id": selected_instance_id,
+            "stream_id": stream_id,
+            "event": threading.Event(),
+            "result": {
+                "status": "cancelled",
+                "button_id": "",
+            },
+        }
+        with self._active_input_lock:
+            if self._active_input_goal is not None:
+                self.get_logger().warning(
+                    f"rejecting RequestUserInput from '{goal_request.engine_id}': "
+                    "another engine's goal is already active"
+                )
+                return GoalResponse.REJECT
+            self._active_input_goal = goal_state
+            self._pending_goal_states[id(goal_request)] = goal_state
+
+        if panel_json:
+            # Auto-resolved against UnderlyingFunction.Name "UpdatePanel"
+            # (see UnrealRemoteWebsocket.resolve_functions); "Update Panel"
+            # is only the hardcoded fallback DisplayName if that hasn't
+            # resolved yet. "PanelJSON" is still the bare UFUNCTION
+            # parameter name (no space) either way.
+            self.ue.call_resolved_function(
+                "UpdatePanel", {"PanelJSON": panel_json}, fallback_display_name="Update Panel"
+            )
+        if "objects" in request:
+            # An explicit (possibly empty) "objects" key means the caller
+            # is actively declaring the candidate-object list -- including
+            # an empty list, e.g. the Orchestrator's own browse session at
+            # boot when no engine has registered any perception class yet
+            # -- and must be pushed so UE clears any stale overlay from a
+            # previous goal/process. A genuinely omitted key (not present
+            # in the request at all) still means "panel-only, don't touch
+            # objects" and is left alone.
+            self._push_engine_objects(objects, selected_instance_id, stream_id)
         return GoalResponse.ACCEPT
 
     @staticmethod
@@ -1639,52 +1756,41 @@ class UiBridgeNode(Node):
         )
 
     def _on_request_user_input_execute(self, goal_handle):
+        """Attaches this goal's now-available ``goal_handle`` to the state
+        dict ``_on_request_user_input_goal`` already built (and recorded in
+        ``self._active_input_goal``/``self._pending_goal_states``) before
+        this goal was even accepted -- see that method's docstring. Doesn't
+        rebuild the dict or re-push the initial panel/objects: both already
+        happened there, and re-doing either here would re-open the exact
+        accept-to-execute race this split is meant to close (a concurrent
+        update may have already changed ``objects``/``selected_instance_id``
+        on the dict in the meantime, which a blind rebuild here would lose
+        -- see ``_on_update_user_input_panel``)."""
         goal = goal_handle.request
-        request = parse_request_json(goal.request_json)
-        panel_json = request.get("panel_json") or ""
-        objects = request.get("objects") or []
-        selected_instance_id = request.get("selected_instance_id") or ""
-        stream_id = request.get("stream_id") or ""
-        button_ids = panel_button_ids(panel_json)
-        object_ids = frozenset(o.get("instance_id", "") for o in objects)
-        done_event = threading.Event()
-        goal_state = {
-            "engine_id": goal.engine_id,
-            "token": bytes(goal.token),
-            "goal_handle": goal_handle,
-            "button_ids": button_ids,
-            "object_ids": object_ids,
-            "objects": list(objects),
-            "selected_instance_id": selected_instance_id,
-            "stream_id": stream_id,
-            "event": done_event,
-            "result": {
-                "status": "cancelled",
-                "button_id": "",
-            },
-        }
+        goal_state = self._pending_goal_states.pop(id(goal), None)
+        if goal_state is None:
+            # Shouldn't happen -- _on_request_user_input_goal always builds
+            # and records one for every goal the framework goes on to
+            # execute. Fall back to a minimal dict instead of crashing, if
+            # it ever does.
+            goal_state = {
+                "engine_id": goal.engine_id,
+                "token": bytes(goal.token),
+                "goal_handle": None,
+                "button_ids": frozenset(),
+                "object_ids": frozenset(),
+                "objects": [],
+                "selected_instance_id": "",
+                "stream_id": "",
+                "event": threading.Event(),
+                "result": {"status": "cancelled", "button_id": ""},
+            }
+            with self._active_input_lock:
+                if self._active_input_goal is None:
+                    self._active_input_goal = goal_state
         with self._active_input_lock:
-            self._active_input_goal = goal_state
-
-        if panel_json:
-            # Auto-resolved against UnderlyingFunction.Name "UpdatePanel"
-            # (see UnrealRemoteWebsocket.resolve_functions); "Update Panel"
-            # is only the hardcoded fallback DisplayName if that hasn't
-            # resolved yet. "PanelJSON" is still the bare UFUNCTION
-            # parameter name (no space) either way.
-            self.ue.call_resolved_function(
-                "UpdatePanel", {"PanelJSON": panel_json}, fallback_display_name="Update Panel"
-            )
-        if "objects" in request:
-            # An explicit (possibly empty) "objects" key means the caller
-            # is actively declaring the candidate-object list -- including
-            # an empty list, e.g. the Orchestrator's own browse session at
-            # boot when no engine has registered any perception class yet
-            # -- and must be pushed so UE clears any stale overlay from a
-            # previous goal/process. A genuinely omitted key (not present
-            # in the request at all) still means "panel-only, don't touch
-            # objects" and is left alone.
-            self._push_engine_objects(objects, selected_instance_id, stream_id)
+            goal_state["goal_handle"] = goal_handle
+        done_event = goal_state["event"]
 
         try:
             while not done_event.is_set():
@@ -1723,10 +1829,11 @@ class UiBridgeNode(Node):
         finally:
             with self._active_input_lock:
                 # Only clear the slot if it's still pointing at our own
-                # goal -- _on_ui_acquire_control's abort path may have
-                # already cleared it (or, in principle, a newer goal could
-                # already occupy it), so a blind unconditional clear here
-                # could wipe out a different, still-active goal.
+                # goal -- _on_ui_acquire_control's abort path (or
+                # _on_request_user_input_cancel) may have already cleared
+                # it (or, in principle, a newer goal could already occupy
+                # it), so a blind unconditional clear here could wipe out a
+                # different, still-active goal.
                 if self._active_input_goal is goal_state:
                     self._active_input_goal = None
             # Whatever panel/objects this goal pushed is now stale, but
