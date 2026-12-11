@@ -46,4 +46,5 @@ subscribes:
   - /scene_camera/depth/camera_info
   - /engine_overlay/image_raw
   - /joint_states
+  - /gripper_state
   - /base/joint_states

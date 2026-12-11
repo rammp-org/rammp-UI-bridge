@@ -1,19 +1,19 @@
 """Thin rclpy bridge between an Unreal Engine touchscreen UI and the RAMMP
 Orchestrator, per ``docs/NODE_INTERFACE.md``. Talks to the Orchestrator
 (and to engines) purely via ``rammp_ui_bridge_interfaces``'s generic
-``RequestUserInput``/``UpdateUserInputPanel`` mechanism -- it no longer
-depends on ``rammp_orchestrator_interfaces`` at all.
+``RequestUserInput``/``UpdateUserInputPanel`` mechanism, except for the Home
+and gripper buttons (below).
 
 **Governing principle (§5.1): UE only ever reports a tap.** UE sends exactly
 two command shapes -- ``select_object`` (tapped an object) and
 ``button_press`` (tapped a button on the current ``InteractionPanel``).
 Every caller -- the Orchestrator's own always-open browse session and any
 engine running an action -- is a ``~/request_user_input``/
-``~/request_user_input/update`` caller; this bridge never originates
-Orchestrator calls (``select_object``/``deselect``/``control``/
-``execute_action``) on its own anymore. A tap is resolved purely against
+``~/request_user_input/update`` caller. A tap is resolved purely against
 whichever ``RequestUserInput`` goal is currently active (see
-``_try_resolve_active_input_goal``); there is no other dispatch path.
+``_try_resolve_active_input_goal``). One exception: the Home and gripper
+buttons (``arm_control`` events) belong to no goal, and ask the Orchestrator
+to run the ``go_home`` engine (see ``_on_arm_button``).
 
 **Engine-driven user input (§3.3.2).** This node serves
 ``~/request_user_input`` (``rammp_ui_bridge_interfaces/RequestUserInput``),
@@ -94,7 +94,7 @@ from typing import Any
 
 import rclpy
 import tf2_ros
-from rclpy.action import ActionServer, CancelResponse, GoalResponse
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
@@ -108,13 +108,17 @@ from rclpy.qos import (
 from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import Bool
 
+from rammp_arm_interfaces.msg import GripperState
 from rammp_common_interfaces.msg import ControlStatus
 from rammp_common_interfaces.srv import AcquireControl, ReleaseControl
+from rammp_orchestrator_interfaces.action import ExecuteAction
+from rammp_orchestrator_interfaces.msg import Result
 from rammp_ui_bridge_interfaces.action import RequestUserInput
 from rammp_ui_bridge_interfaces.msg import EngineOverlayImage
 from rammp_ui_bridge_interfaces.srv import SetEngineOverlayVisible, UpdateUserInputPanel
 
 from ramms_tools.streaming import StreamSender
+from ..arm_buttons import ENGINE as ARM_BUTTONS_ENGINE, ArmButtonRefused, go_home_action
 from ..unreal_remote_websocket import UnrealRemoteWebsocket
 
 # ramms_tools.streaming (StreamSender) uses plain stdlib logging and never
@@ -740,6 +744,23 @@ class UiBridgeNode(Node):
         self.create_timer(
             self.get_parameter("connection_publish_period").value,
             self._publish_connection_status,
+        )
+
+        # The Home and gripper buttons (_on_arm_button). Before self.ue, whose
+        # thread calls it.
+        self._gripper: tuple[float, bool, float] | None = None
+        self._gripper_sub = self.create_subscription(
+            GripperState,
+            "/gripper_state",
+            self._on_gripper_state,
+            qos_profile_sensor_data,
+            callback_group=self._cb_group,
+        )
+        self._execute_action_client = ActionClient(
+            self,
+            ExecuteAction,
+            "/rammp_orchestrator/execute_action",
+            callback_group=self._cb_group,
         )
 
         self.ue = UnrealRemoteWebsocket(
@@ -1389,7 +1410,8 @@ class UiBridgeNode(Node):
         and ``button_press``. Every tap is resolved purely against
         whichever ``RequestUserInput`` goal is currently active (the
         Orchestrator's own always-open browse session, or an engine's,
-        while it runs an action) -- there is no other dispatch path."""
+        while it runs an action) -- except an ``arm_control`` one, which
+        goes to _on_arm_button."""
         try:
             command = json.loads(raw)
         except (TypeError, ValueError):
@@ -1400,6 +1422,9 @@ class UiBridgeNode(Node):
         # with the UI team); "cmd" is kept as a fallback for compatibility
         # with this bridge's originally-documented schema.
         cmd = command.get("event_type", command.get("cmd"))
+        if cmd == "arm_control":
+            self._on_arm_button(command)
+            return
         if cmd not in ("select_object", "object_tapped", "button_press"):
             self.get_logger().error(f"ignoring UserInput with unknown cmd: {cmd!r}")
             return
@@ -1410,6 +1435,44 @@ class UiBridgeNode(Node):
             f"dropped UserInput {command!r}: no active RequestUserInput goal "
             "matched it (nobody is currently offering this tap)"
         )
+
+    def _on_gripper_state(self, msg: GripperState) -> None:
+        self._gripper = (msg.position, msg.present, time.monotonic())
+
+    def _on_arm_button(self, command: dict[str, Any]) -> None:
+        """The Home or gripper button was tapped: asks the Orchestrator for
+        the go_home engine's action. This node never commands the arm; the
+        Orchestrator refuses the goal while another action runs."""
+        try:
+            if self.ue.ui_events_mode != "notify":
+                # "poll" replays the taps UE still holds when it connects,
+                # which would move the arm with nobody having tapped.
+                raise ArmButtonRefused("only with ue_ui_events_mode notify, not poll")
+            action_id = go_home_action(command.get("action"), self._gripper, time.monotonic())
+            if not self._execute_action_client.server_is_ready():
+                raise ArmButtonRefused("the orchestrator is not up")
+        except ArmButtonRefused as why:
+            self.get_logger().error(f"arm button {command!r} ignored: {why}")
+            return
+        self.get_logger().info(f"arm button {command!r}: {ARM_BUTTONS_ENGINE}:{action_id}")
+        goal = ExecuteAction.Goal(
+            engine_id=ARM_BUTTONS_ENGINE, action_id=action_id, params_json="{}"
+        )
+        self._execute_action_client.send_goal_async(goal).add_done_callback(
+            self._on_arm_button_sent
+        )
+
+    def _on_arm_button_sent(self, future) -> None:
+        handle = future.result()
+        if not handle.accepted:
+            self.get_logger().error("arm button: the orchestrator refused the goal")
+            return
+        handle.get_result_async().add_done_callback(self._on_arm_button_done)
+
+    def _on_arm_button_done(self, future) -> None:
+        result = future.result().result.result
+        if result.status == Result.STATUS_FAILED:
+            self.get_logger().error(f"arm button failed: {result.error_code} {result.payload_json}")
 
     def _try_resolve_active_input_goal(self, cmd: str, command: dict[str, Any]) -> bool:
         """Returns True if the tap matched the active ``RequestUserInput``

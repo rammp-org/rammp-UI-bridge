@@ -2,8 +2,8 @@
 
 This document specifies the `rammp_ui_bridge` node's interface:
 language-agnostic (applies equally to a Python/`rclpy` or C++/`rclcpp`
-implementation). **The bridge has no dependency on
-`rammp_orchestrator_interfaces` at all** -- every caller (the
+implementation). **The bridge calls the Orchestrator for one thing only**,
+the Home and gripper buttons (§5.1) -- every caller (the
 Orchestrator's own always-open browse session, or an active engine) talks
 to it exclusively through `rammp_ui_bridge_interfaces`'s
 `RequestUserInput`/`UpdateUserInputPanel` mechanism (§3.1) plus the UE
@@ -17,8 +17,9 @@ implementation-language question itself.
   parameters), plus whichever ROS2 node currently holds the
   `ui_control` arbitration grant (§3.1.1) -- the Orchestrator by default,
   or an active engine while it executes an action. The bridge itself has
-  no notion of "the Orchestrator" as a distinct peer anymore: it never
-  calls out to it, it just serves whoever holds the grant.
+  no notion of "the Orchestrator" as a distinct peer: it just serves
+  whoever holds the grant, and calls out to it only for the Home and
+  gripper buttons (§5.1).
 
 ## 2. Parameters
 
@@ -729,10 +730,9 @@ there's still nothing for the bridge to subscribe to for that part of
 
 No other services, actions, or topics advertised to ROS2 clients besides
 those listed above; all UI interaction besides them happens over the UE
-WebSocket, not ROS2 -- and, as of this revision, the bridge has no
-ROS2-facing Orchestrator-specific interface at all (no `select_object`/
-`deselect`/`control`/`execute_action`/`get_detected_objects` client calls
-remain).
+WebSocket, not ROS2. The bridge's one Orchestrator client is
+`/rammp_orchestrator/execute_action`, for the Home and gripper buttons
+(§5.1); it also subscribes to `/gripper_state` for them.
 
 ## 5. UE-facing interface (Remote Control WebSocket)
 
@@ -910,6 +910,24 @@ ID doesn't match what it's offering, the bridge logs a warning and drops
 the command -- nobody is currently offering that tap, since exactly one
 caller (the Orchestrator or one executing engine) ever holds `ui_control`
 at a time (§3.1.1).
+
+**The Home and gripper buttons** (`{"event_type": "arm_control", "action":
+"home_arm" | "toggle_gripper", "seq": N}`, rammp-org/rammp-ui#133) are the one
+exception: they are about no panel, so they neither need nor end a
+`RequestUserInput` goal. Each tap sends the Orchestrator one `execute_action`
+goal for the `go_home` engine:
+
+| `action` | `go_home` action |
+|---|---|
+| `home_arm` | `home` |
+| `toggle_gripper` | `close_gripper` with the gripper open (`/gripper_state` position at most 0.10), else `open_gripper` |
+
+The Orchestrator refuses it while another action runs. The bridge itself
+ignores a tap, and logs why, when the Orchestrator is not up, when the
+gripper's state is missing or over 1 s old (`toggle_gripper` only), and in
+`ue_ui_events_mode:=poll`, which can replay taps from before the bridge
+started. It needs the `go_home` engine and an Orchestrator with
+`objectless_actions`.
 
 Unknown `event_type`/`cmd` values, and values that don't parse as JSON at
 all, are logged and dropped the same way -- never forwarded to anyone --
